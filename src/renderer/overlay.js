@@ -152,7 +152,7 @@ function renderConnection() {
   if (!ch) { if (noticeKind === 'conn') showNotice(''); return; }
   const gone = linkStatus(ch) === 'gaveup';
   let content;
-  if (capture[ch] === 'waiting') content = 'Waiting for the recorder on the other PC.';
+  if (capture[ch] === 'waiting') content = 'Waiting for the recorder on the other PC. Open Understudy Recorder there. Not using it today? End the meeting and turn it off in Settings > Other PC.';
   else if (capture[ch] === 'starting') content = 'Opening the audio input.';
   else if (capture[ch] === 'lost' && capMsg[ch]) content = capMsg[ch];
   else if (!gone) content = `Lost ${ch === 'them' ? 'the meeting audio' : 'the microphone'}. Reconnecting.`;

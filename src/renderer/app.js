@@ -48,6 +48,7 @@ let homeCtx = null;    // Home's start panel while it is showing: { styles, row,
 const notesState = new Map(); // meeting id -> 'working'
 const KEPT = 'Your ticks and updates are kept.'; // what the Rewrite notes button tells (the old ticks and updates are carried into the new notes)
 const notesMsg = new Map();   // meeting id -> how far the notes have got ("Part 2 of 5")
+const notesErr = new Map();   // meeting id -> why the notes could not be written (kept on show until they are)
 const updateDrafts = new Map(); // meeting id -> an update typed but not added yet
 let meetingsCtx = null; // the Meetings page while it shows: { progress(id, message), refresh(id) }
 let knowledgeTab = 'folders';
@@ -139,7 +140,10 @@ function chipSpecs(styles) {
   const s = S(), a = s.audio;
   const style = styles.find((p) => p.id === s.copilot.personality);
   const stt = cfg.sttProviders[s.stt.provider], llm = cfg.llmProviders[s.llm.live.provider];
-  return [
+  // A setting that applies to every meeting from then on: shown first, so a call on this PC does not start waiting for a
+  // recorder nobody opened.
+  const remote = s.remote && s.remote.enabled ? [{ id: 'source', ic: 'wave', label: 'Audio from', value: s.remote.listen === 'room' ? 'Other PC (room)' : 'Other PC', warn: true }] : [];
+  return [...remote,
     { id: 'mic', ic: 'mic', label: 'Microphone', value: a.captureMic !== false ? 'on' : 'off', off: a.captureMic === false },
     { id: 'system', ic: 'speaker', label: 'Computer audio', value: a.captureSystem !== false ? 'on' : 'off', off: a.captureSystem === false },
     { id: 'stt', ic: 'wave', label: 'Speech', value: hasKey(stt) ? sttShort(stt) : 'No key', warn: !hasKey(stt) },
@@ -223,6 +227,12 @@ function systemItems() {
     { type: 'action', pinned: true, icon: 'sliders', label: 'More audio settings…', onSelect: toSettings('speech') }];
 }
 
+function sourceItems() {
+  return [
+    { type: 'check', id: 'remote', label: 'Take the audio from the other PC', desc: 'Its Understudy Recorder sends the meeting audio here. Turn off to use this PC for the next meeting.', checked: true, onSelect: () => chipSave({ remote: { enabled: false } }, 'mic') },
+    { type: 'action', pinned: true, icon: 'sliders', label: 'Other PC settings…', onSelect: toSettings('remote') }];
+}
+
 function sttItems() {
   const cur = S().stt.provider;
   return [...Object.entries(cfg.sttProviders).map(([id, p]) => ({
@@ -266,7 +276,7 @@ function modeItems() {
 
 function openChip(id, label, anchor) {
   if (!homeCtx) return;
-  const items = { mic: () => micItems(micCache), system: systemItems, stt: sttItems, llm: llmItems, style: () => styleItems(homeCtx.styles), mode: modeItems }[id]();
+  const items = { source: sourceItems, mic: () => micItems(micCache), system: systemItems, stt: sttItems, llm: llmItems, style: () => styleItems(homeCtx.styles), mode: modeItems }[id]();
   const menu = popMenu(anchor, items, { label });
   if (id === 'mic' && menu) listMics().then((found) => { micCache = found; menu.update(micItems(found)); });
 }
@@ -334,7 +344,9 @@ pages.home = async () => {
     drawChips(homeNext);
     hero = h('section', { class: 'panel hero' },
       h('h2', { text: 'Start a meeting' }),
-      h('p', { class: 'sub muted', text: ready ? 'Works with Zoom, Teams, Meet or any call playing on this computer. Nothing joins the meeting.' : 'Needs an AI key and a speech key.' }),
+      h('p', { class: 'sub muted', text: !ready ? 'Needs an AI key and a speech key.'
+        : s.remote && s.remote.enabled ? 'The audio comes from Understudy Recorder on the other PC. Open it there before you start.'
+          : 'Works with Zoom, Teams, Meet or any call playing on this computer. Nothing joins the meeting.' }),
       h('div', { class: 'startrow' }, title, startBtn),
       row);
   }
@@ -835,7 +847,8 @@ pages.meetings = async (openId) => {
     const body = review || (meetingTab === 'transcript' ? transcriptView(m.transcript, (from, el) => renameSpeaker(id, from, el, m.meta.room === undefined), m.meta.room)
       : working ? h('div', {}, h('p', { class: 'muted', text: 'Writing the notes. The transcript is already saved.' }), h('p', { class: 'muted notesmsg', role: 'status', 'aria-live': 'polite', dataset: { notesMsg: id }, text: notesMsg.get(id) || '' }), h('div', { class: 'skeleton' }, h('i'), h('i'), h('i')))
         : hasNotes ? notesDoc(m.notes, (index, done, text, box) => tickTask(id, index, done, text, box))
-          : h('div', { class: 'empty' }, icon('file', 30), h('b', { text: 'No notes for this meeting' }), 'The transcript is saved. Notes can be written from it at any time.'));
+          : h('div', { class: 'empty' }, icon('file', 30), h('b', { text: 'No notes for this meeting' }), 'The transcript is saved. Notes can be written from it at any time.',
+            (notesErr.get(id) || (list.find((x) => x.id === id) || {}).notesError) ? h('p', { class: 'muted', role: 'alert', text: notesErr.get(id) || list.find((x) => x.id === id).notesError }) : null));
     const turnsCount = (m.transcript.match(/^\*\*\[/gm) || []).length;
     const bodyBox = h('div', { class: 'dbody scr' }, body);
     // Under the notes, outside what scrolls: add a line to the meeting without leaving the page.
@@ -1985,6 +1998,7 @@ window.api.on((m) => {
     case 'notes': {
       const was = notesState.get(m.id) === 'working';
       if (m.status === 'working') { notesState.set(m.id, 'working'); notesMsg.set(m.id, m.message || ''); } else { notesState.delete(m.id); notesMsg.delete(m.id); }
+      if (m.status === 'error') notesErr.set(m.id, m.message || ''); else notesErr.delete(m.id);
       if (m.status === 'working' && meetingsCtx) { if (was) meetingsCtx.progress(m.id, m.message); else meetingsCtx.refresh(m.id); }
       if (m.status === 'done') toast(`Notes ready: ${m.title}`);
       if (m.status === 'error') toast(m.message, 'error', 12000);

@@ -304,7 +304,7 @@ const quit = between('async function quitApp()', '// ---------------------------
 const audioIpc = between("  ipcMain.on('audio'", "  // Queue only the start of a test");
 
 function wiring({ remote = true, mic = true, system = true, micFrom = DEFAULTS.remote.micFrom, listen = 'computer', fail = '', bridgeFactory } = {}) {
-  const events = [], broadcasts = [], handlers = {};
+  const events = [], broadcasts = [], handlers = {}, inputs = [];
   const s = { audio: { captureMic: mic, captureSystem: system }, remote: { enabled: remote, host: '127.0.0.1', port: 0, listen, micFrom }, stt: {} };
   const meeting = new EventEmitter();
   Object.assign(meeting, { active: false, paused: false,
@@ -313,10 +313,11 @@ function wiring({ remote = true, mic = true, system = true, micFrom = DEFAULTS.r
     async pause() { events.push(['meeting.pause']); meeting.paused = true; },
     resume() { events.push(['meeting.resume']); meeting.paused = false; },
     async stop() { events.push(['meeting.stop']); meeting.active = false; if (fail === 'stop') throw new Error('Save refused.'); return { meta: { id: 'test' }, turns: 0, cost: {} }; },
-    pushAudio: (...args) => events.push(['audio', ...args])
+    pushAudio: (...args) => events.push(['audio', ...args]),
+    setInputDown: (key, down) => inputs.push([key, down])
   });
   const win = { once() {}, showInactive() {}, hide() {}, isVisible: () => false, isDestroyed: () => false, isMinimized: () => false, webContents: { isLoading: () => false } };
-  const rig = { events, broadcasts, meeting, s, handlers };
+  const rig = { events, broadcasts, meeting, s, handlers, inputs };
   const deps = { connectionTest: { async cancel() {} }, channelPlan, meeting, settings: { get: () => s, getSecret() {} }, remoteConfig: {}, createListener,
     createBridge(options) {
       rig.options = options;
@@ -498,6 +499,7 @@ test('main accepts only known recorder capture states and protects them from loc
 test('main displays waiting and updates each remote input independently with the precise failure', async () => {
   const rig = wiring({ micFrom: 'recorder' }); await rig.api.start();
   rig.options.onState('waiting'); assert.deepEqual(rig.api.state().captureStatus, { me: 'waiting', them: 'waiting' });
+  assert.deepEqual(rig.inputs.at(-1), ['recorder', true], 'the idle stop waits while the recorder is away');
   rig.options.onCaptureStatus('on', '', 'them');
   rig.options.onCaptureStatus('error', 'Microphone access denied.', 'me');
   assert.deepEqual(rig.api.state().captureStatus, { me: 'error', them: 'on' });

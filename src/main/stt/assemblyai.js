@@ -3,13 +3,15 @@ const { EventEmitter } = require('node:events');
 const WebSocket = require('ws');
 
 const DEFAULT_URL = 'wss://streaming.assemblyai.com/v3/ws';
+const { Liveness } = require('./liveness');
 
 // AssemblyAI Universal-Streaming (v3). Same events as DeepgramStream.
 class AssemblyAiStream extends EventEmitter {
-  constructor({ apiKey, model = 'universal-streaming-english', language = 'en', keyterms = [], sampleRate = 16000, baseUrl }) {
+  constructor({ apiKey, model = 'universal-streaming-english', language = 'en', keyterms = [], sampleRate = 16000, baseUrl, liveness }) {
     super();
     if (model === 'universal-streaming-english' && language && !/^en/i.test(language)) model = 'universal-streaming-multilingual';
     this.opts = { apiKey, model, keyterms, sampleRate, baseUrl };
+    this.live = new Liveness(liveness);
     this.ws = null;
     this.closing = false;
     this.fatal = false;
@@ -40,16 +42,19 @@ class AssemblyAiStream extends EventEmitter {
 
   _connect() {
     this.emit('state', this.retry ? 'reconnecting' : 'connecting');
-    const ws = new WebSocket(this.url(), { headers: { Authorization: this.opts.apiKey } });
+    // A half-up network must not hold a connection attempt for the operating system's own timeout.
+    const ws = new WebSocket(this.url(), { headers: { Authorization: this.opts.apiKey }, handshakeTimeout: 10000 });
     this.ws = ws;
     ws.on('open', () => {
       this.doneTurns.clear(); // turn numbers start again from 0 in every session
       this.openedAt = Date.now();
       this.emit('state', 'listening');
-      for (const buf of this.queue) ws.send(buf);
+      this.live.watch(ws, () => { try { ws.terminate(); } catch {} });
+      this._emitGap();
+      for (const buf of this.queue) { ws.send(buf); this.live.sent(buf.length / 2 / this.opts.sampleRate); }
       this.queue = []; this.queuedBytes = 0;
     });
-    ws.on('message', (raw, isBinary) => { if (!isBinary) this._onMessage(raw.toString()); });
+    ws.on('message', (raw, isBinary) => { this.live.heard(); if (!isBinary) this._onMessage(raw.toString()); });
     ws.on('unexpected-response', (_req, res) => {
       this.fatal = [400, 401, 402, 403].includes(res.statusCode);
       this.emit('error', new Error(res.statusCode === 401 || res.statusCode === 403 ? 'AssemblyAI rejected the API key.' : `AssemblyAI refused the connection (HTTP ${res.statusCode}).`));
@@ -58,6 +63,8 @@ class AssemblyAiStream extends EventEmitter {
     ws.on('error', (e) => { if (!this.fatal && !this.closing) this.emit('error', new Error(`AssemblyAI connection problem: ${e.message}`)); });
     ws.on('close', (code, reason) => {
       if (this.ws !== ws) return;
+      this.live.stop();
+      if (!this.closing && code !== 3008) this.live.closed(); // 3008: a session reaching its length limit, nothing lost
       if (this.openedAt) { this.sessionSeconds += (Date.now() - this.openedAt) / 1000; this.openedAt = 0; }
       this._settleUnformatted();
       if (this.partial) { this.partial = null; this.emit('partial', ''); }
@@ -101,6 +108,12 @@ class AssemblyAiStream extends EventEmitter {
     } else this._partial(order, t);
   }
 
+  // Speech lost while the service could not be reached gets a line in the transcript (see liveness.js).
+  _emitGap() {
+    const text = this.live.takeGap();
+    if (text) this.emit('final', { text, speaker: null, gap: true });
+  }
+
   _partial(order, text) {
     if (text && (!this.partial || order >= this.partial.order)) {
       this.partial = { order, text };
@@ -140,10 +153,14 @@ class AssemblyAiStream extends EventEmitter {
       if (data.length - end > 0 && data.length - end < min) end = data.length; // never leave a too-short tail
       const part = data.subarray(off, end);
       const buf = Buffer.from(part.buffer, part.byteOffset, part.byteLength);
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(buf);
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) { this.ws.send(buf); this.live.sent(part.length / this.opts.sampleRate); }
       else if (!this.fatal && !this.closing) {
         this.queue.push(Buffer.from(buf)); this.queuedBytes += buf.length;
-        while (this.queuedBytes > this.opts.sampleRate * 2 * 15 && this.queue.length) this.queuedBytes -= this.queue.shift().length;
+        while (this.queuedBytes > this.opts.sampleRate * 2 * 15 && this.queue.length) {
+          const old = this.queue.shift();
+          this.queuedBytes -= old.length;
+          this.live.dropped(old.length / 2 / this.opts.sampleRate);
+        }
       }
       if (end === data.length) break;
     }
@@ -153,8 +170,16 @@ class AssemblyAiStream extends EventEmitter {
     this.closing = true;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.live.stop();
     const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) { try { ws && ws.terminate(); } catch {} this._settleUnformatted(); return; }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      // Ending while the service is unreachable: what was held for it is lost too.
+      try { ws && ws.terminate(); } catch {}
+      this._settleUnformatted();
+      if (!this.fatal) { this.live.closed(); this.live.dropped(this.queuedBytes / 2 / this.opts.sampleRate); this._emitGap(); }
+      this.queue = []; this.queuedBytes = 0;
+      return;
+    }
     await new Promise((resolve) => {
       const done = () => { clearTimeout(timer); resolve(); };
       const timer = setTimeout(() => { try { ws.terminate(); } catch {} done(); }, 2500);

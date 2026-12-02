@@ -21,15 +21,17 @@ let deviceTimer = null;
 
 function report(channels, message) { window.api.captureStatus({ channels, message }); }
 
+// Resolves to { stream, substitute }: substitute is true when the chosen device is gone and the default is used instead.
 async function micStream(deviceId) {
   // No processing: automatic gain in particular can move the Windows input
   // level, which the meeting app is using too.
   const base = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 };
-  if (deviceId && deviceId !== 'default') {
-    try { return await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: deviceId } }, video: false }); }
+  const chosen = !!deviceId && deviceId !== 'default';
+  if (chosen) {
+    try { return { stream: await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: deviceId } }, video: false }), substitute: false }; }
     catch (e) { if (e.name !== 'OverconstrainedError' && e.name !== 'NotFoundError') throw e; /* that device is gone: fall back to the default */ }
   }
-  return navigator.mediaDevices.getUserMedia({ audio: base, video: false });
+  return { stream: await navigator.mediaDevices.getUserMedia({ audio: base, video: false }), substitute: chosen };
 }
 
 async function systemStream() {
@@ -50,7 +52,7 @@ async function systemStream() {
   return stream;
 }
 
-function attach(channel, stream) {
+function attach(channel, stream, substitute = false) {
   for (const old of active.filter((a) => a.channel === channel)) detach(old);
   const source = ctx.createMediaStreamSource(stream);
   const node = new AudioWorkletNode(ctx, 'pcm-collector', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit', channelInterpretation: 'speakers' });
@@ -63,13 +65,13 @@ function attach(channel, stream) {
   const mute = ctx.createGain();
   mute.gain.value = 0;
   source.connect(node); node.connect(mute); mute.connect(ctx.destination);
-  const entry = { channel, stream, source, node, mute };
+  const entry = { channel, stream, source, node, mute, substitute };
   for (const track of stream.getAudioTracks()) {
     track.addEventListener('ended', () => {
       // Headset unplugged, device disabled, output device changed...
       if (!active.includes(entry)) return;
       detach(entry);
-      report({ [channel]: 'lost' }, channel === 'me' ? 'The microphone was disconnected. Trying the default microphone.' : 'Computer audio capture stopped. Trying to restart it.');
+      report({ [channel]: 'lost' }, channel === 'me' ? 'The microphone was disconnected. Trying to reopen it.' : 'Computer audio capture stopped. Trying to restart it.');
       retries[channel] = 0;
       scheduleRetry(channel, 1200);
     });
@@ -97,16 +99,18 @@ async function defaultOutputLabel() {
   } catch { return ''; }
 }
 
-async function open(channel, fallback, gen = startGen) {
+// A retry asks for the chosen microphone again: a device that is busy (NotReadableError) must not be swapped for the
+// default without a word. micStream falls back only when the chosen device is gone, and that is reported.
+async function open(channel, retrying, gen = startGen) {
   if (!wanted || !ctx || gen !== startGen || opening[channel]) return;
   opening[channel] = true;
   try {
-    const stream = channel === 'me' ? await micStream(fallback ? 'default' : wanted.micDeviceId) : await systemStream();
+    const { stream, substitute } = channel === 'me' ? await micStream(wanted.micDeviceId) : { stream: await systemStream(), substitute: false };
     if (!wanted || !ctx || gen !== startGen) { for (const t of stream.getTracks()) { try { t.stop(); } catch {} } return; } // stopped while opening
-    try { attach(channel, stream); }
+    try { attach(channel, stream, substitute); }
     catch (e) { for (const track of stream.getTracks()) track.stop(); throw e; }
     retries[channel] = 0; lastError[channel] = '';
-    report({ [channel]: 'on' });
+    report({ [channel]: 'on' }, substitute ? 'Your chosen microphone is not available. Using the Windows default microphone until it is back.' : undefined);
     if (channel === 'them') {
       const label = await defaultOutputLabel();
       if (gen === startGen) outputLabel = label;
@@ -114,7 +118,7 @@ async function open(channel, fallback, gen = startGen) {
   } catch (e) {
     if (gen !== startGen || !wanted) return;
     // After a device change the system can take a few seconds to settle.
-    if (fallback && retries[channel] < 4) { retries[channel] += 1; scheduleRetry(channel, 1500 * retries[channel], gen); return; }
+    if (retrying && retries[channel] < 4) { retries[channel] += 1; scheduleRetry(channel, 1500 * retries[channel], gen); return; }
     const what = channel === 'me' ? 'The microphone could not be opened' : 'Computer audio could not be captured';
     const hint = channel === 'me' ? ' Check that a microphone is connected and that Windows allows desktop apps to use it (Settings > Privacy & security > Microphone).' : '';
     const message = `${what}: ${e.message || e.name}.${hint}`;
@@ -172,9 +176,15 @@ navigator.mediaDevices.addEventListener('devicechange', () => {
   const gen = startGen;
   deviceTimer = setTimeout(async () => {
     if (!wanted || !ctx || gen !== startGen) return;
-    if (wanted.mic && !active.some((a) => a.channel === 'me') && !opening.me) {
+    const mic = active.find((a) => a.channel === 'me');
+    if (wanted.mic && !mic && !opening.me) {
       retries.me = 0;
       scheduleRetry('me', 300, gen);
+    } else if (mic?.substitute && !opening.me) {
+      // On the default only because the chosen microphone was missing: go back to it once it is listed again.
+      let back = false;
+      try { back = (await navigator.mediaDevices.enumerateDevices()).some((d) => d.kind === 'audioinput' && d.deviceId === wanted.micDeviceId); } catch {}
+      if (back && wanted && gen === startGen && active.includes(mic)) { retries.me = 0; scheduleRetry('me', 300, gen); }
     }
     if (!wanted.system) return;
     const now = await defaultOutputLabel();

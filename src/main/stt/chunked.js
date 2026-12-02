@@ -63,6 +63,7 @@ class ChunkedStream extends EventEmitter {
     this.closing = false;
     this.stopped = false;
     this.failures = 0;
+    this.failedSeconds = 0;   // speech in clips that failed since the last one that got through
     this.timeoutMs = timeoutMs;
     this.stopWaitMs = stopWaitMs;
     this.inflight = 0;
@@ -246,10 +247,12 @@ class ChunkedStream extends EventEmitter {
       const res = job.res;
       if (res.error) {
         this.failures++;
+        this.failedSeconds += job.seconds; // marked in the transcript once speech gets through again (or at the end)
         this.emit('partial', ''); // do not leave the "…" marker on screen
         if (this.listenerCount('error')) this.emit('error', res.error);
       } else {
         this.failures = 0;
+        this._emitFailedGap();
         const text = (res.text || '').trim();
         if (text && !isPhantom(text, job.seconds)) this.emit('final', { text, speaker: null });
         else this.emit('partial', '');
@@ -323,6 +326,14 @@ class ChunkedStream extends EventEmitter {
     return { text: j.text || '' };
   }
 
+  // Clips that failed leave a line in the transcript, one per unbroken run of failures, so the notes do not read
+  // as if nothing was missed.
+  _emitFailedGap() {
+    const s = Math.round(this.failedSeconds);
+    this.failedSeconds = 0;
+    if (s >= 1) this.emit('final', { text: `[Some speech could not be transcribed, so about ${s} second${s === 1 ? '' : 's'} is missing here.]`, speaker: null, gap: true });
+  }
+
   _idle() { return this.order.length ? new Promise((r) => this.idleWaiters.push(r)) : Promise.resolve(); }
 
   async stop() {
@@ -341,6 +352,7 @@ class ChunkedStream extends EventEmitter {
       await Promise.race([this._idle(), new Promise((r) => { drain = this.clock.setTimeout(r, 50); })]);
       this.clock.clearTimeout(drain);
     }
+    this._emitFailedGap();
     this.stopped = true;
     this.order = this.order.filter((j) => j.state !== 'queued');
     for (const t of [this.pumpTimer, this.recoverTimer]) if (t) this.clock.clearTimeout(t);

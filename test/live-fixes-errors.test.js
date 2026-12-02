@@ -340,6 +340,19 @@ test('a card lists a file only when a passage of it matched at least two of the 
   } finally { await m.close(); }
 });
 
+test('recent talk that shares words with a file does not make that file back an answer to a different question', async () => {
+  const lib = await libraryOf(FILES);
+  const m = await meetingWith({ notesFor: () => [], library: lib });
+  try {
+    m.session._onFinal('me', 'We rotate the deploy token in the pipeline every month, that part is fine.', 'Me', '1.1');
+    const other = await m.run('ask', { typed: 'When will the database migration finish this quarter?' });
+    assert.deepEqual(other.files, [], 'the runbook matches the talk, not the question');
+    assert.ok(m.calls.at(-1).userText.includes('rotate the deploy token'), 'the model still gets the hit');
+    const same = await m.run('ask', { typed: 'How do we rotate the deploy token in the pipeline?' });
+    assert.deepEqual(same.files, [path.join('work', 'deploy-token-rotation.md')]);
+  } finally { await m.close(); }
+});
+
 test('only the actions that answer something list files, and the transcript counts toward the question', async () => {
   const lib = await libraryOf(FILES);
   const m = await meetingWith({ notesFor: () => [], library: lib });

@@ -472,7 +472,9 @@ class MeetingStore {
           meta = { id, title: `Recovered meeting ${hm(start)}`, autoTitle: true, date: ymd(start), start: hm(start), startMs: start.getTime(), end: '', durationMin: 0, speakers: [] };
         }
         if (!meta) {
-          // Nothing usable: keep the file aside rather than deleting it.
+          // Nothing usable: keep the file aside rather than deleting it. No meeting file will follow, so its answer
+          // review is told now (first, so a failed write keeps the autosave for the next start) instead of waiting.
+          if (ID_RE.test(id)) this.markAnswerReviewNoTranscript(id);
           fs.mkdirSync(path.join(this.liveDir, 'corrupt'), { recursive: true });
           fs.renameSync(path.join(this.liveDir, f), path.join(this.liveDir, 'corrupt', f));
           continue;

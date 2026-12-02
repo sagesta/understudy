@@ -2,8 +2,12 @@
 const { assessAnswers } = require('./review-answers');
 
 // Results live beside each suggestion. Only in-flight work and retry timers belong to this app instance.
+// A meeting file that has not arrived a day after the last suggestion is not coming (deleted, or never saved):
+// the review then goes ahead without a transcript, which Claude marks as unclear, instead of waiting for ever.
+const WAIT_FOR_TRANSCRIPT_MS = 24 * 60 * 60 * 1000;
+
 function createAnswerReviewJobs({ store, llm, hasKey, getModel, isLive, notify, assess = assessAnswers,
-  retryDelays = [60000, 300000, 1800000] }) {
+  retryDelays = [60000, 300000, 1800000], waitLimitMs = WAIT_FOR_TRANSCRIPT_MS, now = Date.now }) {
   const queue = new Set(), failures = new Map(), awaitingTranscript = new Set();
   let active = null, closed = false;
 
@@ -12,14 +16,17 @@ function createAnswerReviewJobs({ store, llm, hasKey, getModel, isLive, notify, 
     failures.delete(id);
   }
 
+  const waitedOut = all => now() - Math.max(...all.map(entry => entry.at)) >= waitLimitMs;
+
   function status(id) {
     if (active?.id === id) return { state: 'working' };
-    if (!store.getAnswerReview(id).some(entry => !entry.assessment)) return { state: 'ready' };
+    const all = store.getAnswerReview(id);
+    if (!all.some(entry => !entry.assessment)) return { state: 'ready' };
     if (isLive(id)) return { state: 'pending', message: 'Claude will review the suggestions when the meeting ends.' };
     if (!hasKey()) return { state: 'needs-key', message: 'Add your Anthropic key in Settings > API keys. The review will start automatically.' };
     const failure = failures.get(id);
     if (failure) return { state: 'error', message: failure.message };
-    if (awaitingTranscript.has(id)) return { state: 'pending', message: 'Waiting for the saved meeting transcript to arrive.' };
+    if (awaitingTranscript.has(id) && !waitedOut(all)) return { state: 'pending', message: 'Waiting for the saved meeting transcript to arrive.' };
     enqueue(id);
     return { state: 'pending', message: 'Queued for Claude to review.' };
   }
@@ -46,12 +53,12 @@ function createAnswerReviewJobs({ store, llm, hasKey, getModel, isLive, notify, 
     active = { id, controller };
     try {
       if (isLive(id) || !hasKey()) return;
-      const entries = store.getAnswerReview(id).filter(entry => !entry.assessment);
+      const all = store.getAnswerReview(id), entries = all.filter(entry => !entry.assessment);
       if (!entries.length) return;
       const saved = store.find(id);
       // A sidecar may have synced while another PC is still recording. Only the recording PC
-      // can confirm that a meeting really ended without a transcript.
-      if (!saved && !store.answerReviewWithoutTranscript(id)) { awaitingTranscript.add(id); return; }
+      // can confirm that a meeting really ended without a transcript, or a long silence.
+      if (!saved && !store.answerReviewWithoutTranscript(id) && !waitedOut(all)) { awaitingTranscript.add(id); return; }
       awaitingTranscript.delete(id);
       const transcript = saved?.transcript || '';
       notify(id);

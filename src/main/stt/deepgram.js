@@ -3,6 +3,7 @@ const { EventEmitter } = require('node:events');
 const WebSocket = require('ws');
 
 const DEFAULT_URL = 'wss://api.deepgram.com/v1/listen';
+const { Liveness } = require('./liveness');
 
 // What a listener says while someone else holds the floor. A one-word run of
 // one of these between two stretches of the same voice is a real second voice;
@@ -55,9 +56,10 @@ function runText(run) {
 // `epoch` counts successful connections. Deepgram numbers speakers afresh on
 // each one, so "Speaker 1" in two epochs may be two different people.
 class DeepgramStream extends EventEmitter {
-  constructor({ apiKey, model = 'nova-3', language = 'en', diarize = false, keyterms = [], sampleRate = 16000, baseUrl }) {
+  constructor({ apiKey, model = 'nova-3', language = 'en', diarize = false, keyterms = [], sampleRate = 16000, baseUrl, liveness }) {
     super();
     this.opts = { apiKey, model, language, diarize, keyterms, sampleRate, baseUrl };
+    this.live = new Liveness(liveness);
     this.ws = null;
     this.closing = false;
     this.queue = []; // audio waiting for the socket to open
@@ -104,22 +106,27 @@ class DeepgramStream extends EventEmitter {
 
   _connect() {
     this.emit('state', this.retry ? 'reconnecting' : 'connecting');
-    const ws = new WebSocket(this.url(), { headers: { Authorization: `Token ${this.opts.apiKey}` } });
+    // A half-up network must not hold a connection attempt for the operating system's own timeout.
+    const ws = new WebSocket(this.url(), { headers: { Authorization: `Token ${this.opts.apiKey}` }, handshakeTimeout: 10000 });
     this.ws = ws;
     ws.on('open', () => {
       this.epoch++;
       this.connectionOffset = this.audioSeconds;
       this.emit('state', 'listening');
+      this.live.watch(ws, () => { try { ws.terminate(); } catch {} });
+      this._emitGap();
       for (const buf of this.queue) {
         ws.send(buf);
-        this.audioSeconds += (buf.length / 2) / this.opts.sampleRate;
+        const seconds = (buf.length / 2) / this.opts.sampleRate;
+        this.audioSeconds += seconds;
+        this.live.sent(seconds);
       }
       if (this.queue.length) { this.sentAny = true; this.lastAudioAt = Date.now(); }
       this.queue = []; this.queuedBytes = 0;
     });
     // Only a connection that actually answers counts as healthy; one that opens
     // and is dropped straight away must keep backing off.
-    ws.on('message', (raw, isBinary) => { this.retry = 0; if (!isBinary) this._onMessage(raw.toString()); });
+    ws.on('message', (raw, isBinary) => { this.retry = 0; this.live.heard(); if (!isBinary) this._onMessage(raw.toString()); });
     ws.on('unexpected-response', (_req, res) => {
       this.fatal = res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 402 || res.statusCode === 400;
       const why = res.statusCode === 401 || res.statusCode === 403 ? 'Deepgram rejected the API key.' : res.statusCode === 402 ? 'Deepgram reports insufficient credit.' : `Deepgram refused the connection (HTTP ${res.statusCode}).`;
@@ -129,6 +136,8 @@ class DeepgramStream extends EventEmitter {
     ws.on('error', (e) => { if (!this.fatal && !this.closing) this.emit('error', new Error(`Deepgram connection problem: ${e.message}`)); });
     ws.on('close', (code) => {
       if (this.ws !== ws) return;
+      this.live.stop();
+      if (!this.closing) this.live.closed();
       this._flush();
       if (code === 1008 || code === 4001 || code === 4003) { this.fatal = true; this.emit('error', new Error('Deepgram closed the connection: the API key was not accepted.')); }
       if (this.closing || this.fatal) { this.emit('state', 'closed'); return; }
@@ -170,6 +179,13 @@ class DeepgramStream extends EventEmitter {
     }
   }
 
+  // Speech lost while the service could not be reached gets a line in the transcript, so the notes do not read
+  // as if nothing was missed (the session keeps a gap line but does not treat it as speech).
+  _emitGap() {
+    const text = this.live.takeGap();
+    if (text) this.emit('final', { text, speaker: null, gap: true, epoch: this.epoch });
+  }
+
   _flush() {
     if (!this.segments.length) {
       // An interim result that never became a final one must not stay on screen.
@@ -205,14 +221,19 @@ class DeepgramStream extends EventEmitter {
     const buf = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.audioSeconds += pcm.length / this.opts.sampleRate;
+      this.live.sent(pcm.length / this.opts.sampleRate);
       this.ws.send(buf);
       this.sentAny = true;
       this.lastAudioAt = Date.now();
     } else if (!this.fatal && !this.closing) {
-      // Hold up to about 15 seconds of audio while (re)connecting.
+      // Hold up to about 15 seconds of audio while (re)connecting; older audio is dropped and counted.
       this.queue.push(Buffer.from(buf));
       this.queuedBytes += buf.length;
-      while (this.queuedBytes > this.opts.sampleRate * 2 * 15 && this.queue.length) this.queuedBytes -= this.queue.shift().length;
+      while (this.queuedBytes > this.opts.sampleRate * 2 * 15 && this.queue.length) {
+        const old = this.queue.shift();
+        this.queuedBytes -= old.length;
+        this.live.dropped(old.length / 2 / this.opts.sampleRate);
+      }
     }
   }
 
@@ -227,8 +248,16 @@ class DeepgramStream extends EventEmitter {
     clearInterval(this.keepAlive);
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.live.stop();
     const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) { try { ws && ws.terminate(); } catch {} this._flush(); return; }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      // Ending while the service is unreachable: what was held for it is lost too.
+      try { ws && ws.terminate(); } catch {}
+      this._flush();
+      if (!this.fatal) { this.live.closed(); this.live.dropped(this.queuedBytes / 2 / this.opts.sampleRate); this._emitGap(); }
+      this.queue = []; this.queuedBytes = 0;
+      return;
+    }
     await new Promise((resolve) => {
       const done = () => { clearTimeout(timer); resolve(); };
       const timer = setTimeout(() => { try { ws.terminate(); } catch {} done(); }, 2000);

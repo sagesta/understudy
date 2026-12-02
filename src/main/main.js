@@ -452,16 +452,27 @@ function liveEnded(r) {
   try { if (liveCopy) liveCopy.ended(r ? { file: r.file, turns: r.turns, error: r.saveError, title: r.meta && r.meta.title, end: r.meta && r.meta.end } : {}); } catch { /* the live copy never stops a meeting from ending */ }
 }
 
-// Quitting during a meeting saves it first.
+// Quitting during a meeting saves it first, and writes its notes (as does a meeting that ended moments before):
+// otherwise the meeting is left with no notes and nothing says why. A stuck model must not keep the app open.
+const QUIT_NOTES_WAIT_MS = 180000;
 async function quitApp() {
   if (quitting) return;
   quitting = true;
+  let ended = null;
   try { await serial(async () => {
     if (connectionTest) await connectionTest.cancel();
     stopCapture();
     if (bridge) { bridge.setWanted('stopped'); await bridge.close(); bridge = null; }
-    if (meeting && meeting.active) liveEnded(await meeting.stop());
+    if (meeting && meeting.active) { ended = await meeting.stop(); liveEnded(ended); }
   }); } catch { /* the autosave still holds the transcript */ }
+  try {
+    if (ended && ended.file) writeNotes(ended.meta, ended.transcriptMd, ended.transcriptPlain);
+    if (notesJobs.size) {
+      for (const win of [overlayWin, appWin]) if (win && !win.isDestroyed()) win.hide();
+      if (tray && !tray.isDestroyed()) tray.setToolTip('Understudy: writing the notes, then closing');
+      await waitForNotes(QUIT_NOTES_WAIT_MS);
+    }
+  } catch { /* quitting goes ahead: the transcript is saved and notes can be written later */ }
   app.quit();
 }
 
@@ -602,6 +613,7 @@ async function _startMeeting({ title } = {}) {
         },
         onState: (state) => {
           if (!bridge || !['connected', 'disconnected', 'waiting'].includes(state)) return;
+          meeting.setInputDown('recorder', state !== 'connected'); // the idle stop waits while the recorder is away
           if (!meeting.active || meeting.paused || meeting.stopping) return;
           const next = state === 'connected' ? 'starting' : 'waiting';
           updateCapture({ them: next, ...(plan.micRemote && !plan.roomRemote ? { me: next } : {}) });
@@ -662,8 +674,15 @@ async function _stopMeeting() {
 
 // Notes are written after the transcript is already safely on disk. `rewrite` is a second go at a saved meeting:
 // the ticks and updates the person made in the old notes are carried into the new ones (meetings/carry-over.js).
-async function writeNotes(meta, transcriptMd, transcriptPlain, { rewrite = false } = {}) {
+// A failure the model provider is likely to get over by itself (network, overload, rate limit) is tried again later,
+// on the same schedule as answer reviews; the last failure stays on show for the meeting until notes are written.
+const NOTES_RETRY_MS = [60000, 300000, 1800000];
+const NOTES_TRANSIENT = new Set(['network', 'timeout', 'rate_limit', 'server', 'empty']);
+const notesFailed = new Map(); // meeting id -> { message, timer }
+async function writeNotes(meta, transcriptMd, transcriptPlain, { rewrite = false, attempt = 0 } = {}) {
   if (notesJobs.has(meta.id)) return;
+  clearTimeout(notesFailed.get(meta.id)?.timer);
+  notesFailed.delete(meta.id);
   const ac = new AbortController();
   notesJobs.set(meta.id, ac);
   broadcast({ type: 'notes', id: meta.id, status: 'working' });
@@ -676,10 +695,28 @@ async function writeNotes(meta, transcriptMd, transcriptPlain, { rewrite = false
     broadcast({ type: 'notes', id: meta.id, status: 'done', file, title: meta.title });
     if (settings.get().library.includeMeetings !== false) reindexLibrary();
   } catch (e) {
-    broadcast({ type: 'notes', id: meta.id, status: 'error', message: `The transcript is saved, but notes could not be written: ${e.message}` });
+    const wait = !quitting && !ac.signal.aborted && NOTES_TRANSIENT.has(e && e.kind) ? NOTES_RETRY_MS[attempt] : undefined;
+    const failure = { message: `The transcript is saved, but notes could not be written: ${e.message}` };
+    if (wait) {
+      const minutes = Math.round(wait / 60000);
+      failure.message += ` Understudy will try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`;
+      failure.timer = setTimeout(() => {
+        if (notesFailed.get(meta.id) === failure && !quitting) writeNotes(meta, transcriptMd, transcriptPlain, { rewrite, attempt: attempt + 1 });
+      }, wait);
+      failure.timer.unref?.();
+    }
+    notesFailed.set(meta.id, failure);
+    broadcast({ type: 'notes', id: meta.id, status: 'error', message: failure.message });
   } finally {
     notesJobs.delete(meta.id);
   }
+}
+
+// Waits (at most `ms`) for notes still being written, then gives up on them: quitting must not hang on a stuck model.
+async function waitForNotes(ms) {
+  const until = Date.now() + ms;
+  while (notesJobs.size && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 250));
+  for (const ac of notesJobs.values()) ac.abort();
 }
 
 // ---------------------------------------------------------------- notes bridge
@@ -1078,7 +1115,7 @@ function setupIpc() {
   // The question the app left alone, answered on request. Returns the card id; the card arrives as a normal 'card' event.
   handle('meeting:answerPassed', (id) => { toggleOverlay(true); return meeting.answerPassed(Number(id)).id; });
 
-  handle('meetings:list', () => store.list({ limit: 300 }).map((m) => ({ ...m, notesWorking: notesJobs.has(m.id) })));
+  handle('meetings:list', () => store.list({ limit: 300 }).map((m) => ({ ...m, notesWorking: notesJobs.has(m.id), notesError: notesFailed.get(m.id)?.message || '' })));
   // The page searches as you type and only the newest search matters. The store reads in small
   // slices so the live meeting is not held up, and abandons an older search; its caller (which
   // would otherwise draw an empty result for a moment) gets the answer to the newest instead.

@@ -119,6 +119,19 @@ test('crash recovery marks only the local zero-turn meeting, and keeps its autos
   assert.equal(fresh.find(meta.id), null);
 });
 
+test('an autosave too damaged to recover is set aside and its answer review stops waiting for a transcript', t => {
+  const { dir, meta, store, entry } = fixture(t);
+  store.saveAnswerReview(meta, entry);
+  const live = path.join(dir, '.live');
+  fs.mkdirSync(live, { recursive: true });
+  fs.writeFileSync(path.join(live, meta.id + '.jsonl'), '{"type":"me\n'); // no meta line and no turns
+  fs.writeFileSync(path.join(live, 'bad name!.jsonl'), 'junk\n');
+  assert.deepEqual(store.recoverOrphans(null), []);
+  assert.ok(fs.existsSync(path.join(live, 'corrupt', meta.id + '.jsonl')));
+  assert.ok(fs.existsSync(path.join(live, 'corrupt', 'bad name!.jsonl')), 'a name that cannot have a review is still set aside');
+  assert.equal(store.answerReviewWithoutTranscript(meta.id), true);
+});
+
 test('invalid ids, malformed data and symlinked review folders cannot create review files', (t) => {
   const { dir, meta, store, entry } = fixture(t);
   for (const id of ['../outside', '', null, '.']) assert.throws(() => store.saveAnswerReview({ ...meta, id }, entry));

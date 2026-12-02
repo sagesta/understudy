@@ -129,6 +129,7 @@ class MeetingSession extends EventEmitter {
     this.personality = 'default';
     this.autoMode = 'questions';
     this.sttErrorAt = {};
+    this.inputsDown = new Set(); // 'stt:<channel>' or 'recorder' while that audio cannot be heard (holds the idle stop)
     this.openSeq = 0;          // how many times the streams have been opened (start + every resume)
     this.suggestions = new Map();  // id -> { id, key, label, name, evidence }: name suggestions awaiting an answer
     this.dismissedNames = new Set(); // `${key}|${lowercased name}` the user said no to
@@ -179,6 +180,7 @@ class MeetingSession extends EventEmitter {
     const s = this.settings.get();
     this.sttErrorAt = {};
     this.idleWarned = false;
+    this.inputsDown.clear();
     this.openSeq = 0;
     this._resetSuggestions();
     this.meta = newMeta(title && title.trim());
@@ -218,6 +220,9 @@ class MeetingSession extends EventEmitter {
     this.idleTimer = setInterval(() => {
       const limit = Number(this.settings.get().copilot.autoStopMinutes);
       if (!this.active || this.stopping || this.paused || !(limit > 0)) return;
+      // Silence is only silence while the audio can be heard: with a speech stream or the recorder down, people may
+      // be talking, so that time does not count towards ending the meeting.
+      if (this.inputsDown.size) { this.lastSpeechAt = Date.now(); this.idleWarned = false; return; }
       const silent = Date.now() - this.lastSpeechAt;
       const warnLead = limit > 2 ? 2 : limit * 0.5;
       if (silent > limit * 60000) { clearInterval(this.idleTimer); this.emit('idle', { minutes: limit }); }
@@ -259,15 +264,20 @@ class MeetingSession extends EventEmitter {
         this.sttErrorAt[ch] = now;
         this.emit('error', { where: 'stt', channel: ch, message: e.message });
       });
-      stream.on('state', (st) => this.emit('stt-state', { channel: ch, state: st }));
-      stream.start();
+      stream.on('state', (st) => {
+        // Only this opening's stream counts: an old one reporting 'closed' after a pause must not hold the idle stop.
+        if (this.streams[ch] === stream) this.setInputDown(`stt:${ch}`, st === 'connecting' || st === 'reconnecting' || st === 'closed');
+        this.emit('stt-state', { channel: ch, state: st });
+      });
       this.streams[ch] = stream;
+      stream.start();
     }
   }
 
   async _closeStreams() {
     const streams = Object.values(this.streams);
     this.streams = {};
+    for (const key of [...this.inputsDown]) if (key.startsWith('stt:')) this.inputsDown.delete(key);
     const elapsed = (Date.now() - this.sttStartedAt) / 1000;
     await Promise.all(streams.map((st) => st.stop().catch(() => {}).finally(() => {
       if (typeof st.removeAllListeners === 'function') st.removeAllListeners();
@@ -328,6 +338,12 @@ class MeetingSession extends EventEmitter {
     this.transcript.setPartial(channel, text);
     this.emit('partial', { channel, text });
     if (!this.stopping && channel === 'them' && text && text !== '…') for (const p of [...this.pendingAuto.values()]) this._scheduleAuto(p.analysis, p.turn, true);
+  }
+
+  // `key` names an audio input that cannot be heard right now ('stt:them', 'recorder'...). While any is down the
+  // idle stop waits: nobody can be heard, which is not the same as nobody speaking.
+  setInputDown(key, down) {
+    if (down) this.inputsDown.add(key); else this.inputsDown.delete(key);
   }
 
   recordAudioGap(channel, text) {
@@ -864,8 +880,11 @@ class MeetingSession extends EventEmitter {
       const pin = this.library.pinned(activePinned);
       pinned = pin.items;
       const extra = pin.files.size * 3;
-      hits = this.library.search(query, { k: 6 + extra, maxChars: extra ? 5200 + pin.chars : 5200 });
-      card.files = FILE_ACTIONS.has(action) ? strongFiles(hits, query) : [];
+      // Whether a file backs the answer is judged on the question's own words: the recent talk shares words with
+      // almost any note, and a file named here turns off the holding note and the "check it" flag below.
+      const basis = focus.trim() ? focus : query;
+      hits = this.library.search(query, { k: 6 + extra, maxChars: extra ? 5200 + pin.chars : 5200, countTerms: basis });
+      card.files = FILE_ACTIONS.has(action) ? strongFiles(hits, basis) : [];
       if (pin.files.size) {
         let used = 0;
         hits = hits.filter((h) => {

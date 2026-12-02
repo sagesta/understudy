@@ -17,7 +17,7 @@ function deferred() {
 const pending = id => ({ id, assessment: null });
 const finish = ({ entries, onAssessment }) => entries.forEach(({ id }) => onAssessment(id, result));
 
-function fixture(t, records, assess = finish) {
+function fixture(t, records, assess = finish, options = {}) {
   const env = { records, folder: 'original', hasKey: true, live: '', scans: 0,
     missingTranscript: new Set(), endedWithoutTranscript: new Set() };
   const calls = [], writes = [], notifications = [];
@@ -40,7 +40,7 @@ function fixture(t, records, assess = finish) {
   const jobs = createAnswerReviewJobs({
     store, llm, hasKey: () => env.hasKey, getModel: () => 'claude-test', isLive: id => env.live === id,
     notify: id => notifications.push(id), retryDelays: [100],
-    assess(request) { calls.push(request); return assess(request); },
+    assess(request) { calls.push(request); return assess(request); }, ...options,
   });
   t.after(() => jobs.close());
   return { env, jobs, calls, writes, llm, notifications };
@@ -175,4 +175,24 @@ test('a remote review waits for its transcript while a meeting finalised without
   await settle();
   assert.deepEqual(writes.map(record => record.id), ['empty', 'syncing']);
   assert.equal(calls[1].transcript, 'Room transcript for syncing');
+});
+
+test('a meeting file that never arrives stops waiting a day after the last suggestion and is reviewed without it', async (t) => {
+  let clock = 1_000_000;
+  const { env, jobs, calls, writes } = fixture(t, { gone: [{ id: 5, at: clock, assessment: null }] }, finish,
+    { now: () => clock, waitLimitMs: 1000 });
+  env.missingTranscript.add('gone');
+  jobs.resume();
+  await settle();
+  assert.equal(calls.length, 0);
+  assert.match(jobs.status('gone').message, /Waiting for the saved meeting transcript/);
+  clock += 999;
+  assert.match(jobs.status('gone').message, /Waiting/);
+  clock += 1;
+  assert.equal(jobs.status('gone').state, 'pending'); // re-queued by the status check itself
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].transcript, '');
+  assert.deepEqual(writes.map(item => item.id), ['gone']);
+  assert.equal(jobs.status('gone').state, 'ready');
 });

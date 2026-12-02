@@ -62,3 +62,61 @@ test('losing a microphone retries its device while loopback continues in the cap
   await window.stopCapture();
   assert.equal(microphone.track.stopped, true); assert.equal(computer.track.stopped, true);
 });
+
+test('a busy chosen microphone is retried as itself, and a missing one is replaced by the default only until it is back', async () => {
+  const statuses = [], asked = [], timers = new Map(), listeners = {};
+  const window = { api: { captureStatus: (status) => statuses.push(status), sendAudio() {} } };
+  const stream = () => {
+    const track = { stop() {}, addEventListener() {} };
+    return { getAudioTracks: () => [track], getTracks: () => [track], getVideoTracks: () => [] };
+  };
+  const failure = (name) => Object.assign(new Error(name), { name });
+  let chosen = 'busy', listed = [];
+  const devices = {
+    addEventListener(name, fn) { listeners[name] = fn; },
+    enumerateDevices: async () => listed,
+    async getUserMedia({ audio }) {
+      const id = audio.deviceId?.exact || 'default';
+      asked.push(id);
+      if (id === 'usb' && chosen === 'busy') throw failure('NotReadableError');
+      if (id === 'usb' && chosen === 'gone') throw failure('NotFoundError');
+      return stream();
+    }
+  };
+  const connect = () => ({ connect() {}, disconnect() {} });
+  const AudioContext = class {
+    state = 'running'; audioWorklet = { addModule: async () => {} };
+    createMediaStreamSource() { return connect(); } createGain() { return { ...connect(), gain: {} }; } async close() {}
+  };
+  const AudioWorkletNode = class { port = { postMessage() {} }; connect() {} disconnect() {} };
+  let timerId = 0;
+  const captureJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'capture.js'), 'utf8');
+  vm.runInNewContext(captureJs, { window, navigator: { mediaDevices: devices }, AudioContext, AudioWorkletNode,
+    setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
+    clearTimeout: (id) => timers.delete(id), setInterval() {}, clearInterval() {}
+  });
+  async function fire(delay) {
+    const entry = [...timers].find(([, timer]) => timer.delay === delay);
+    assert.ok(entry, 'timer set for ' + delay + 'ms');
+    timers.delete(entry[0]); await entry[1].fn();
+  }
+  await window.startCapture({ mic: true, micDeviceId: 'usb' });
+  assert.deepEqual(asked, ['usb']);
+  assert.equal(statuses.at(-1).channels.me, 'error');
+  await fire(15000);
+  assert.deepEqual(asked, ['usb', 'usb'], 'the retry asks for the chosen microphone, not the default');
+  chosen = 'gone';
+  await fire(1500); // a failed retry backs off before the next attempt
+  assert.deepEqual(asked.slice(2), ['usb', 'default']);
+  assert.equal(statuses.at(-1).channels.me, 'on');
+  assert.match(statuses.at(-1).message, /default microphone/);
+  // Something else changes while the chosen microphone is still missing: stay on the default.
+  listeners.devicechange(); await fire(1500);
+  assert.equal([...timers.values()].some((t) => t.delay === 300), false);
+  chosen = 'ok'; listed = [{ kind: 'audioinput', deviceId: 'usb' }];
+  listeners.devicechange(); await fire(1500); await fire(300);
+  assert.equal(asked.at(-1), 'usb');
+  assert.equal(statuses.at(-1).channels.me, 'on');
+  assert.equal(statuses.at(-1).message, undefined);
+  await window.stopCapture();
+});

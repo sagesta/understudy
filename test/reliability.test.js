@@ -133,7 +133,7 @@ test('AssemblyAI keeps delivering turns after it reconnects', async () => {
   const aai = await mockAssemblyAi(['How do we rotate the secrets?']);
   const stream = createStream({ provider: 'assemblyai', language: 'en', models: {} }, () => 'k', 'them', { baseUrlOverride: aai.url });
   const finals = [];
-  stream.on('final', (f) => finals.push(f.text));
+  stream.on('final', (f) => { if (!f.gap) finals.push(f.text); }); // the drop's own "not transcribed" line is tested in stt-liveness
   stream.on('error', () => {});
   stream.start();
   const play = async () => { for (let i = 0; i < 30; i++) { stream.send(speech(0.1)); await sleep(15); } await sleep(200); };

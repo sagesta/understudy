@@ -1,6 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { channelPlan } = require('../src/main/channel-plan');
 const { DEFAULTS, merge } = require('../src/main/settings');
 
@@ -47,7 +49,26 @@ for (const mic of [true, false]) for (const system of [true, false]) {
 test('an enabled recorder with no local Tailscale address cannot silently open this PC’s microphone', () => {
   const plan = channelPlan({ remote: { enabled: true, host: '' }, audio: { captureMic: true } });
   assert.match(plan.error, /Tailscale/);
+  assert.match(plan.error, /^The meeting did not start\./, 'it does not read as if something were still waiting');
+  assert.match(plan.error, /turn the other PC off there/, 'and it names the way out');
   assert.deepEqual(plan.localCapture, []);
+});
+
+test('Home shows when the audio is set to come from the other PC, and its menu turns that off', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'app.js'), 'utf8');
+  const cut = (a, b) => src.slice(src.indexOf(a), src.indexOf(b, src.indexOf(a) + 1));
+  const saved = [];
+  const make = new Function('S', 'cfg', 'hasKey', 'sttShort', 'modeName', 'chipSave', 'toSettings',
+    `${cut('function chipSpecs(', 'function drawChips(')}\n${cut('function sourceItems(', 'function sttItems(')}\nreturn { chipSpecs, sourceItems };`);
+  let s = merge(DEFAULTS, {});
+  const ui = make(() => s, { sttProviders: { [s.stt.provider]: { label: 'Deepgram' } }, llmProviders: { [s.llm.live.provider]: { label: 'Anthropic' } } },
+    () => true, (p) => p.label, () => 'Questions', (patch) => saved.push(patch), () => () => {});
+  assert.equal(ui.chipSpecs([]).some((c) => c.id === 'source'), false, 'nothing extra while this PC is used');
+  s = merge(DEFAULTS, { remote: { enabled: true, host: '100.64.0.1', listen: 'room' } });
+  const first = ui.chipSpecs([])[0];
+  assert.deepEqual([first.id, first.label, first.value, first.warn], ['source', 'Audio from', 'Other PC (room)', true]);
+  ui.sourceItems()[0].onSelect();
+  assert.deepEqual(saved, [{ remote: { enabled: false } }]);
 });
 
 test('missing audio switches retain the default of both inputs being on', () => {

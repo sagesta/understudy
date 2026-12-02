@@ -479,14 +479,15 @@ class Library {
     return { items, files: new Set(items.map((i) => i.file)), chars: used, omitted, newestMs };
   }
 
-  search(query, { k = 6, maxChars = 6000, perFile = 3, exclude = null } = {}) {
+  // countTerms: count `matched` against these words instead of the whole query (the question alone, not the talk around it).
+  search(query, { k = 6, maxChars = 6000, perFile = 3, exclude = null, countTerms = null } = {}) {
     let excluded = null;
     if (exclude && (Array.isArray(exclude) || exclude instanceof Set || typeof exclude[Symbol.iterator] === 'function')) {
       const keys = [...exclude].filter((x) => typeof x === 'string' && x).map((x) => pathKey(x));
       if (keys.length) excluded = new Set(keys);
     }
     const tokens = tokenize(query);
-    const terms = [...new Set(tokens)];
+    const terms = [...new Set(typeof countTerms === 'string' ? tokenize(countTerms) : tokens)];
     const candidateLimit = excluded ? Math.max(k * 8, k * 4 + excluded.size * Math.max(1, perFile) * 2) : k * 4;
     const hits = this.index.search(tokens, candidateLimit); // repeats count: a question said twice outweighs the talk around it
     // How many distinct query terms each candidate passage holds: a passage sharing one word with the question
