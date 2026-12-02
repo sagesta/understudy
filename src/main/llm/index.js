@@ -126,6 +126,10 @@ function createLlm(settings, { allowBaseUrls = false } = {}) {
     return { def, cfg, apiKey, baseUrl: overrideFor(settings, cfg.provider, allowBaseUrls) };
   };
   return {
+    warmLiveProvider() {
+      const provider = settings.get().llm.live.provider;
+      if (Object.hasOwn(PROVIDERS, provider)) PROVIDERS[provider].impl();
+    },
     async streamChat(role, opts) {
       const { def, cfg, apiKey, baseUrl } = resolve(role, opts.override);
       // userCacheChars: how much of the start of userText is the same from one request to the next. Only Anthropic needs it marked

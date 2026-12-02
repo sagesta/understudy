@@ -11,15 +11,37 @@
 <body>
 <main>
   <p id="status" role="status" data-state="unset"><span class="dot" aria-hidden="true"></span><strong id="label">Not set up</strong></p>
-  <p>On the main PC, open Settings &gt; Other PC and press Copy recorder settings. Then press Paste and connect here.</p>
-  <button id="paste" type="button">Paste and connect</button>
-  <div class="manual">
-    <label for="settings">Or paste settings here</label>
-    <div class="entry"><textarea id="settings" rows="2" maxlength="2000" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="message"></textarea><button id="connect" type="button">Connect</button></div>
-  </div>
+  <p id="detail"></p>
   <p id="message" role="alert"></p>
-  <label class="autostart"><input id="autostart" type="checkbox" role="switch">Start with Windows</label>
-  <p class="note">This app sends audio from this PC to your main PC while a meeting is running: the microphone, or the computer audio, as your main PC asks. The icon in the tray shows when.</p>
+  <section id="answer-panel" aria-labelledby="answer-title" hidden>
+    <h2 id="answer-title">Suggested answer</h2>
+    <p id="question" hidden></p>
+    <p id="answer"></p>
+  </section>
+  <div class="actions">
+    <button id="request" type="button" disabled>What to say</button>
+    <button id="quit" type="button">Quit recorder</button>
+  </div>
+  <details id="tools">
+    <summary>Connection and microphone</summary>
+    <div class="options">
+      <button id="discover" type="button">Find main PC</button>
+      <div class="mic-check">
+        <button id="test-mic" type="button">Test room microphone</button>
+        <meter id="level" min="0" max="1" value="0" aria-label="Room microphone level" hidden></meter>
+      </div>
+      <p id="mic-result" role="status"></p>
+      <label class="autostart"><input id="autostart" type="checkbox" role="switch">Start with Windows</label>
+      <details><summary>Use manual settings</summary>
+        <div class="manual">
+          <p>On the main PC, open Settings &gt; Other PC and press Copy recorder settings.</p>
+          <button id="paste" type="button">Paste and connect</button>
+          <label for="settings">Or paste settings here</label>
+          <div class="entry"><textarea id="settings" rows="2" maxlength="2000" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="message"></textarea><button id="connect" type="button">Connect</button></div>
+        </div>
+      </details>
+    </div>
+  </details>
 </main>
 </body>
 </html>

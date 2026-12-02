@@ -240,8 +240,8 @@ class ArgError extends Error {
   constructor(message) { super(message); this.name = 'ArgError'; this.userFacing = true; }
 }
 
-// Remote commands, including remote:test and remote:testCancel, take no data from a window, including extra positional arguments.
-function cleanRemoteArgs(...args) {
+// Commands without inputs also refuse extra positional arguments.
+function cleanNoArgs(...args) {
   if (args.length) throw new ArgError('That request was not understood.');
 }
 
@@ -394,12 +394,13 @@ function cleanSecretValue(value) {
 }
 
 // meetings:renameSpeaker (id, from, to, merge). `merge` is true only when the person has confirmed joining two speakers.
-function cleanRenameSpeakerCall(id, from, to, merge) {
+function cleanRenameSpeakerCall(id, from, to, merge, confirmRoom) {
   meetingId(id);
   if (typeof from !== 'string' || !from.trim() || from.length > 200) throw new ArgError('That speaker is not in this meeting.');
   if (typeof to !== 'string' || to.length > 2000) throw new ArgError('Type a name for this speaker.');
   if (merge !== undefined && merge !== null && typeof merge !== 'boolean') throw new ArgError('Say whether to join the two speakers.');
-  return { id, from, to, merge: merge === true };
+  if (confirmRoom != null && typeof confirmRoom !== 'boolean') throw new ArgError('Say whether this was a room recording.');
+  return { id, from, to, merge: merge === true, confirmRoom: confirmRoom === true };
 }
 
 // What the person is told when the settings or keys file was damaged (settings.js sets loadProblem and
@@ -545,7 +546,7 @@ function cleanCaptureStatus(status) {
 }
 
 module.exports = {
-  cleanIssueReport, cleanRendererError, cleanRemoteArgs,
+  cleanIssueReport, cleanRendererError, cleanNoArgs, cleanRemoteArgs: cleanNoArgs,
   APP_PAGES, SETTINGS_TABS, cleanAppShow, sanitiseSettingsPatch, repairSettings, cleanActionCall, cleanMeetingSet, describeRejected, specFor,
   parseAccel, accelId, shortcutClashes, SHORTCUT_NAMES, cleanPersonalitySave, cleanPersonalityDelete, cleanSecretValue, takeLoadNotice, cleanRenameSpeakerCall,
   ArgError, parseImageDataUrl, cleanNoteAdd, cleanNoteImage, cleanNotesList, cleanPinFolder, cleanActionItemCall, cleanSharedApply, cleanUpdateCall, cleanMeetingTitle, cleanRenameCall, userMessage,

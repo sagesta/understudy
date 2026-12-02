@@ -411,9 +411,9 @@ test('8: a name and an auxiliary that is not a question stays a statement', () =
     const r = analyzeTurn(s, o);
     assert.deepEqual([r.question, r.fire, r.target], [false, false, ''], s);
   }
-  // Punctuation still decides first: a full stop makes a statement of anything.
+  // A full stop is normal in declarative speech, but STT can also put it on a direct request.
   assert.equal(analyzeTurn('Ade what do you think.', ADE).question, false);
-  assert.equal(analyzeTurn('Ade can you take that one.', ADE).question, false);
+  assert.equal(analyzeTurn('Ade can you take that one.', ADE).fire, true);
 });
 
 test('8: names that are ordinary words are not addressed in the bare position', () => {

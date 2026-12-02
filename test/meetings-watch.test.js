@@ -177,6 +177,33 @@ test('stop() twice is fine, nothing fires afterwards and no timer or watch is le
   } finally { Object.assign(global, { setTimeout: real.setTimeout, setInterval: real.setInterval, clearTimeout: real.clearTimeout, clearInterval: real.clearInterval }); fs.watch = real.watch; }
 });
 
+test('a new or updated answer review wakes the watcher, other scratch files do not', async () => {
+  const dir = tmp(), reviews = path.join(dir, 'Answer Reviews');
+  fs.mkdirSync(reviews);
+  const { w, calls } = start(() => dir);
+  try {
+    await sleep(100);
+    for (const name of ['meeting-x.jsonl.tmp', '~$meeting-x.jsonl', 'other.jsonl', 'stray.md'])
+      fs.writeFileSync(path.join(reviews, name), 'data');
+    await sleep(350);
+    assert.equal(calls.n, 0);
+    const review = path.join(reviews, 'meeting-my_room-1.jsonl');
+    fs.writeFileSync(review, 'answer');
+    assert.ok(await until(() => calls.n === 1));
+    fs.appendFileSync(review, 'assessment');
+    assert.ok(await until(() => calls.n === 2));
+  } finally { w.stop(); }
+});
+
+test('only directly contained answer review paths with valid IDs count', () => {
+  assert.ok(worthALook('Answer Reviews\\meeting-a_B-2.jsonl', 'change'));
+  assert.ok(worthALook('Answer Reviews/meeting-' + 'a'.repeat(48) + '.jsonl', 'rename'));
+  for (const name of ['meeting-x.jsonl', 'elsewhere/meeting-x.jsonl', '.sync/Answer Reviews/meeting-x.jsonl',
+    'Answer Reviews/sub/meeting-x.jsonl', 'Answer Reviews/meeting-.jsonl', 'Answer Reviews/meeting-x (copy).jsonl',
+    'Answer Reviews/meeting-' + 'a'.repeat(49) + '.jsonl'])
+    assert.equal(worthALook(name), false, name);
+});
+
 test('which names are worth a look', () => {
   for (const n of ['2026-11-14\\1000-a.md', '2026-11-14/1000-a.MD', '1000-a.md', '2026-11-14']) assert.equal(worthALook(n, 'rename'), true, n);
   assert.equal(worthALook('2026-11-14', 'change'), false, 'a day folder only changes because a file in it did');

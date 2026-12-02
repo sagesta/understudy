@@ -14,6 +14,7 @@ const os = require('node:os');
 const { writeAtomic } = require('../settings');
 const { cleanSpeakerName } = require('../transcript');
 const { cleanMeetingTitle } = require('../validate');
+const answerReview = require('./answer-review');
 
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -110,6 +111,7 @@ function render(meta, notesMd, transcriptMd) {
     `end: ${yamlStr(meta.end || '')}`,
     `duration_min: ${meta.durationMin || 0}`,
     `speakers: [${(meta.speakers || []).map(yamlStr).join(', ')}]`,
+    ...(typeof meta.room === 'boolean' ? [`room_recording: ${meta.room}`] : []),
     // Front matter the person added themselves, written back as it was found.
     ...(extras.some((x) => /^source:/.test(x)) ? [] : ['source: understudy']),
     ...extras,
@@ -121,7 +123,7 @@ function render(meta, notesMd, transcriptMd) {
 
 /// The front-matter keys Understudy writes itself. Any other line is the
 // person's own and is carried through every rewrite untouched.
-const BUILT_IN = new Set(['id', 'title', 'date', 'start', 'end', 'duration_min', 'speakers']);
+const BUILT_IN = new Set(['id', 'title', 'date', 'start', 'end', 'duration_min', 'speakers', 'room_recording']);
 const KEY_LINE = /^([A-Za-z_][\w-]*):\s*(.*)$/;
 
 function parseYamlList(inner) {
@@ -227,6 +229,7 @@ function parse(text, file) {
     end: TIME_RE.test(str(m.end)) ? m.end : '',
     durationMin: Number(m.duration_min) || 0,
     speakers: Array.isArray(m.speakers) ? m.speakers : [],
+    ...(['true', 'false'].includes(m.room_recording) ? { room: m.room_recording === 'true' } : {}),
     frontExtra: extra.map((x) => x.lines.join('\n')),
   };
   return out;
@@ -361,6 +364,7 @@ const LIVE_BACK = 'Recovery copy is working again.';
 class MeetingStore {
   constructor(meetingsDir, liveDir, { onLiveProblem } = {}) {
     this.dir = meetingsDir || defaultMeetingsDir();
+    this._reviewSummaries = new Map();
     this.onLiveProblem = onLiveProblem; // (message) => void: the autosave of a running meeting has failed, or works again
     this._live = new Map(); // meeting id -> { first, lines, bytes, full, problem }: see beginLive()
     this.liveDir = liveDir || path.join(this.dir, '.live');
@@ -373,6 +377,25 @@ class MeetingStore {
     this._notes = new Map(); // file -> { size, mtimeMs, notes }: the notes the daily digest needs, a few days' worth
     this._cacheDir = this.dir; // the folder is changed in place from Settings: a cache of another folder is dropped
     this._searchSeq = 0; // the newest searchAsync(): an older one stops when it sees it has been overtaken
+  }
+
+  saveAnswerReview(meta, entry) { return answerReview.save(this.dir, meta, entry); }
+  getAnswerReview(id) { return answerReview.get(this.dir, id); }
+  markAnswerReviewNoTranscript(id, startMs) { return answerReview.markNoTranscript(this.dir, id, startMs); }
+  answerReviewWithoutTranscript(id) { return answerReview.withoutTranscript(this.dir, id); }
+  saveAnswerAssessment(id, answerId, assessment) { return answerReview.assess(this.dir, id, answerId, assessment); }
+  listPendingAnswerReviews() {
+    return answerReview.list(this.dir, this._reviewSummaries).filter((row) => row.pending > 0).map((row) => row.meetingId);
+  }
+
+  listAnswerReviews() {
+    const summaries = answerReview.list(this.dir, this._reviewSummaries);
+    if (!summaries.length) return summaries;
+    // The notes writer or a later rename may have replaced the placeholder saved with the first answer.
+    const from = summaries[summaries.length - 1].date, to = summaries[0].date;
+    const titles = new Map(this.list({ from, to, limit: Infinity }).map((m) => [m.id, m.title]));
+    for (const row of summaries) row.title = titles.get(row.meetingId) || row.title;
+    return summaries;
   }
 
   // ---- live autosave: one JSON line per event, so a crash loses nothing ----
@@ -463,6 +486,10 @@ class MeetingStore {
           const clock = (ms) => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
           const md = list.map((t) => `**[${clock(t.t)}] ${t.speaker}:** ${t.text}`).join('\n\n');
           recovered.push(this.save(meta, '_Recovered after the app closed unexpectedly. Notes have not been generated._', md));
+        } else if (meta.id === id && Number.isSafeInteger(meta.startMs)) {
+          // Only the local autosave establishes this meeting ended without a recoverable turn.
+          // Mark its review first so a write failure retains the autosave for the next start.
+          this.markAnswerReviewNoTranscript(id, meta.startMs);
         }
         fs.unlinkSync(path.join(this.liveDir, f));
       } catch { /* leave the file for the next start */ }
@@ -479,7 +506,7 @@ class MeetingStore {
   // own spelling: a transcriber can split one person into two labels, so joining is sometimes the point, but it
   // cannot be undone and is therefore asked for. Only the case of a speaker's own name changes freely.
   // Returns { file, notesMentionOld, merged } where `merged` is the name joined into, or ''.
-  renameSpeaker(id, from, to, { reserved = [], merge = false } = {}) {
+  renameSpeaker(id, from, to, { reserved = [], merge = false, confirmRoom = false } = {}) {
     const found = this.find(id);
     if (!found) throw new Error('That meeting file no longer exists.');
     // Work from one reading of the file, so that what is checked, changed and
@@ -493,8 +520,9 @@ class MeetingStore {
     if (!next) throw new Error('Type a name for this speaker.');
     if (next === from) throw new Error('That is already the name.');
     const same = (a) => String(a).replace(/\s+/g, ' ').trim().toLowerCase();
-    // Checked before anything else about the speaker: this name is not available whatever else is true.
-    if ((Array.isArray(reserved) ? reserved : []).some((x) => typeof x === 'string' && x.trim() && same(x) === same(next))) throw plain('That is your own name. Choose another.');
+    // Older files did not record the capture mode. Only the owner can identify them as room recordings.
+    const legacyRoom = m.meta.room === undefined && confirmRoom === true;
+    if (!legacyRoom && !m.meta.room && (Array.isArray(reserved) ? reserved : []).some((x) => typeof x === 'string' && x.trim() && same(x) === same(next))) throw plain('That is your own name. Choose another.');
     if (![...m.transcript.matchAll(/^\*\*\[[^\]\n]+\] (.+?):\*\*/gm)].some((l) => l[1] === from)) throw new Error('That speaker is not in this meeting.');
     const others = new Map(); // normalised name -> the spelling the meeting has
     for (const x of m.meta.speakers || []) if (x !== from && !others.has(same(x))) others.set(same(x), x);
@@ -511,7 +539,7 @@ class MeetingStore {
     }
     // "**[hh:mm:ss] Label:** text": only the label of a paragraph is touched, never the words.
     const transcript = m.transcript.replace(/^(\*\*\[[^\]\n]+\] )(.+?)(:\*\*)/gm, (all, a, label, c) => (label === from ? `${a}${next}${c}` : all));
-    const meta ={ ...m.meta, speakers: [...new Set((m.meta.speakers || []).map((x) => (x === from ? next : x)))] };
+    const meta = { ...m.meta, ...(legacyRoom ? { room: true } : {}), speakers: [...new Set((m.meta.speakers || []).map((x) => (x === from ? next : x)))] };
     const esc = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     let notes = m.notes;
     // "Speaker 2" must not match inside "Speaker 21". Named speakers are never
@@ -538,16 +566,30 @@ class MeetingStore {
     if (!insidePath(root, real)) throw new Error('Refusing to read a meeting file outside the Meetings folder.');
   }
 
-  save(meta, notesMd, transcriptMd) {
+  // Use the same snapshot for merging and checking external edits in the initial save and a rewrite.
+  updateSavedNotes(id, build) {
+    const file = this._shown(id);
+    if (!file) throw plain('That meeting file no longer exists.', { notFound: true });
+    this._assertConfined(file);
+    const raw = fs.readFileSync(file, 'utf8');
+    const current = parse(raw, file);
+    if (current.meta.id !== id || current.frontMatter !== 'ok') throw plain(UNREADABLE);
+    const next = build(current);
+    return this.save(next.meta, next.notes, next.transcript, { file, raw });
+  }
+
+  save(meta, notesMd, transcriptMd, expected) {
     if (!ID_RE.test(String(meta.id)) || !DATE_RE.test(String(meta.date)) || !TIME_RE.test(String(meta.start))) throw new Error('This meeting file has an invalid id, date or start time, so it was not written.');
-    const existingFile = this._idx.get(meta.id) || null;
+    const existingFile = expected?.file || this._idx.get(meta.id) || null;
     // A meeting object that never came from a file (the live one) knows nothing of
     // front matter the person added since: keep what the file on disk has.
     if (!Array.isArray(meta.frontExtra) && existingFile) {
       try { this._assertConfined(existingFile); meta = { ...meta, frontExtra: parse(fs.readFileSync(existingFile, 'utf8'), existingFile).meta.frontExtra }; } catch { /* no earlier file to keep anything from */ }
     }
     const file = this._fileFor(meta, existingFile);
-    writeAtomic(file, render(meta, notesMd, transcriptMd));
+    const contents = render(meta, notesMd, transcriptMd);
+    if (expected && fs.readFileSync(existingFile, 'utf8') !== expected.raw) throw plain('This meeting file changed while notes were being saved. Try again.');
+    writeAtomic(file, contents);
     // Remove the old file after a retitle - but not when the two names are the same file, and only
     // while it is still this meeting (a sync service may have put something else there).
     if (existingFile && !sameFile(existingFile, file) && this._idAt(existingFile) === meta.id) { try { fs.unlinkSync(existingFile); } catch {} }

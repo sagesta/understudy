@@ -12,6 +12,7 @@ let levelTimer = null;
 let wanted = null;
 const retryTimers = {};   // one per channel: both can drop at the same moment
 const retries = { me: 0, them: 0 };
+const lastError = { me: '', them: '' };
 const opening = { me: false, them: false };
 let outputLabel = null;   // the default playback device when capture started
 let themPeak = 0;
@@ -102,17 +103,24 @@ async function open(channel, fallback, gen = startGen) {
   try {
     const stream = channel === 'me' ? await micStream(fallback ? 'default' : wanted.micDeviceId) : await systemStream();
     if (!wanted || !ctx || gen !== startGen) { for (const t of stream.getTracks()) { try { t.stop(); } catch {} } return; } // stopped while opening
-    attach(channel, stream);
-    retries[channel] = 0;
-    if (channel === 'them') outputLabel = await defaultOutputLabel();
-    if (gen === startGen && wanted) report({ [channel]: 'on' });
+    try { attach(channel, stream); }
+    catch (e) { for (const track of stream.getTracks()) track.stop(); throw e; }
+    retries[channel] = 0; lastError[channel] = '';
+    report({ [channel]: 'on' });
+    if (channel === 'them') {
+      const label = await defaultOutputLabel();
+      if (gen === startGen) outputLabel = label;
+    }
   } catch (e) {
     if (gen !== startGen || !wanted) return;
     // After a device change the system can take a few seconds to settle.
     if (fallback && retries[channel] < 4) { retries[channel] += 1; scheduleRetry(channel, 1500 * retries[channel], gen); return; }
     const what = channel === 'me' ? 'The microphone could not be opened' : 'Computer audio could not be captured';
     const hint = channel === 'me' ? ' Check that a microphone is connected and that Windows allows desktop apps to use it (Settings > Privacy & security > Microphone).' : '';
-    report({ [channel]: 'error' }, `${what}: ${e.message || e.name}.${hint}`);
+    const message = `${what}: ${e.message || e.name}.${hint}`;
+    if (message !== lastError[channel]) { report({ [channel]: 'error' }, message); lastError[channel] = message; }
+    // Some USB and loopback drivers recover without a devicechange event.
+    if (e.name !== 'NotAllowedError' && e.name !== 'SecurityError') scheduleRetry(channel, 15000, gen);
   } finally {
     if (gen === startGen) opening[channel] = false;
   }
@@ -127,7 +135,8 @@ window.startCapture = async function startCapture(opts) {
   ctx = mine;
   await mine.audioWorklet.addModule('pcm-worklet.js');
   if (gen !== startGen) { try { await mine.close(); } catch {} return false; }
-  if (ctx.state !== 'running') await ctx.resume().catch(() => {});
+  if (ctx.state !== 'running') await ctx.resume();
+  if (gen === startGen && ctx.state !== 'running') throw new Error('The audio device did not start.');
   if (gen !== startGen) { try { await mine.close(); } catch {} return false; }
   report({ me: opts.mic ? 'starting' : 'off', them: opts.system ? 'starting' : 'off' });
   await Promise.all([opts.mic ? open('me', false, gen) : null, opts.system ? open('them', false, gen) : null]);
@@ -148,6 +157,7 @@ window.stopCapture = async function stopCapture() {
   wanted = null;
   opening.me = false;
   opening.them = false;
+  retries.me = retries.them = 0; lastError.me = lastError.them = ''; levels = { me: 0, them: 0 };
   clearInterval(levelTimer); clearTimeout(hintTimer); clearTimeout(deviceTimer);
   for (const k of Object.keys(retryTimers)) clearTimeout(retryTimers[k]);
   for (const entry of [...active]) detach(entry);
@@ -171,6 +181,9 @@ navigator.mediaDevices.addEventListener('devicechange', () => {
     if (!wanted || !wanted.system || !ctx || gen !== startGen) return;
     const entry = active.find((a) => a.channel === 'them');
     if (!entry) { if (!opening.them) { retries.them = 0; scheduleRetry('them', 300, gen); } return; }
-    if (now && outputLabel != null && now !== outputLabel) { detach(entry); retries.them = 0; scheduleRetry('them', 300, gen); }
+    if (now && outputLabel != null && now !== outputLabel) {
+      detach(entry); report({ them: 'lost' }, 'The playback device changed. Reopening computer audio.');
+      retries.them = 0; scheduleRetry('them', 300, gen);
+    }
   }, 1500);
 });

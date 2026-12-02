@@ -214,8 +214,9 @@ test('registerShortcuts never throws, whatever the stored values are', () => {
 function startHarness({ captureThrows = false, trayThrows = false, shortcutsThrow = false } = {}) {
   const log = [];
   const meeting = { active: false, start() { this.active = true; log.push('start'); }, async stop() { this.active = false; log.push('stop'); }, snapshot() { return { active: this.active }; } };
-  const win = { once() {}, showInactive() { log.push('show'); }, hide() { log.push('hide'); }, isDestroyed: () => false, webContents: { isLoading: () => false } };
+  const win = { once() {}, showInactive() { log.push('show'); }, hide() { log.push('hide'); }, isVisible: () => false, isDestroyed: () => false, webContents: { isLoading: () => false } };
   const make = new Function('meeting', 'settings', 'createStream', 'createOverlay', 'startCapture', 'stopCapture', 'registerShortcuts', 'refreshTray', 'getOverlayWin', 'channelPlan', `
+    const showOverlayWindow = (win) => win.showInactive();
     const connectionTest = { async cancel() {} };
     let audioMap, captureChannels, bridge = null, speedRun = null;
     ${between('async function _startMeeting(', 'async function _pauseMeeting')

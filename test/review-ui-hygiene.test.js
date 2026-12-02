@@ -183,10 +183,10 @@ test('app.js: Settings > Claude copy, IPv6 firewall rule, test cancellation, sho
   }, () => {}, (e) => { throw e; });
 
   await clickFw();
-  assert.match(copied.at(-1), /-LocalPort 47616 -RemoteAddress 100\.64\.0\.0\/10 -Action Allow$/);
+  assert.match(copied.at(-1), /-LocalPort 47616,47617 -RemoteAddress 100\.64\.0\.0\/10 -Action Allow$/);
   remoteInfo = { port: 50000, host: 'fd7a:115c:a1e0::1' };
   await clickFw();
-  assert.match(copied.at(-1), /-LocalPort 50000 -RemoteAddress fd7a:115c:a1e0::\/48 -Action Allow$/);
+  assert.match(copied.at(-1), /-LocalPort 50000,47616 -RemoteAddress fd7a:115c:a1e0::\/48 -Action Allow$/);
 
   // Changing host/port or making a new token cancels an active connection test.
   assert.match(panel, /host\.value = r\.host; port\.value = r\.port;[\s\S]*?if \(running\) await call\('remote:testCancel'\);/);

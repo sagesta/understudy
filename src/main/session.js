@@ -1,7 +1,7 @@
 'use strict';
 const { EventEmitter } = require('node:events');
 const { Transcript, MeetingRecall, cleanSpeakerName, tailFromSentence, wordCount } = require('./transcript');
-const { analyzeTurn, splitSentences, classify, MODES } = require('./triggers');
+const { analyzeTurn, splitSentences, classify, isNameCall, MODES } = require('./triggers');
 const { systemPrompt, userPromptParts, ACTIONS } = require('./prompts');
 const { isOrgQuestion } = require('./org-question');
 const { claimsAboutUs } = require('./claims');
@@ -109,6 +109,7 @@ class MeetingSession extends EventEmitter {
     this.streams = {};
     this.cards = new Map();
     this.cardSeq = 0;
+    this.unsavedReviews = [];
     this._notesShown = new Set(); // the once-per-meeting card notes already shown (see ONCE_PER_MEETING)
     this.autoCard = null;      // the newest automatic answer
     this.autoCards = [];       // [{ card, speakerKey }]: automatic answers being written, oldest first
@@ -181,7 +182,8 @@ class MeetingSession extends EventEmitter {
     this.openSeq = 0;
     this._resetSuggestions();
     this.meta = newMeta(title && title.trim());
-    this.transcript = new Transcript({ myLabel: s.me.name || 'Me', echoFilter: s.audio.echoFilter !== false, myNames: [s.me.name, ...(Array.isArray(s.me.aliases) ? s.me.aliases : [])] });
+    this.meta.room = room;
+    this.transcript = new Transcript({ myLabel: s.me.name || 'Me', echoFilter: s.audio.echoFilter !== false, myNames: room ? [] : [s.me.name, ...(Array.isArray(s.me.aliases) ? s.me.aliases : [])] });
     this.recall = new MeetingRecall(this.transcript);
     this.cards = new Map();
     this.cardSeq = 0;
@@ -190,6 +192,7 @@ class MeetingSession extends EventEmitter {
     this.autoCards = [];
     this._clearPending();
     this.recentAsks = new Map();
+    this.lastSayAt = null;
     this._autoTimes = [];
     this._autoTimesYou = [];
     this.cost = { llm: 0, llmKnown: true, inputTokens: 0, outputTokens: 0, sttMinutes: 0, stt: 0 };
@@ -245,7 +248,7 @@ class MeetingSession extends EventEmitter {
         // The provider dropped and reconnected on its own: its speaker numbers may have restarted.
         if (ch === 'them' && seenConnection && connection > seenConnection && this.transcript.names.size) this.emit('hint', { message: SPEAKER_RESTART_HINT });
         seenConnection = connection;
-        this._onFinal(ch, f.text, f.speaker, `${seq}.${connection}`, Boolean(f.gap));
+        this._onFinal(ch, f.text, f.speaker, `${seq}.${connection}`, Boolean(f.gap), f.remainingPartial);
       });
       stream.on('error', (e) => {
         // A notice (transcription running behind, caught up) is news, not a fault: shown as a hint, never throttled.
@@ -327,13 +330,17 @@ class MeetingSession extends EventEmitter {
     if (!this.stopping && channel === 'them' && text && text !== '…') for (const p of [...this.pendingAuto.values()]) this._scheduleAuto(p.analysis, p.turn, true);
   }
 
+  recordAudioGap(channel, text) {
+    if (this.active && !this.paused) this._onFinal(channel, text, null, '', true, this.transcript.partials[channel]);
+  }
+
   // `gap`: the speech stream's note that speech was skipped. It is kept like any turn, so the saved
   // file shows the gap, but it is not speech: it is not analysed and does not count as someone speaking.
-  _onFinal(channel, text, speaker, epoch, gap = false) {
+  _onFinal(channel, text, speaker, epoch, gap = false, remainingPartial = '') {
     if (!this.active) return;
     if (!gap) this.lastSpeechAt = Date.now();
-    const res = this.transcript.addFinal(channel, text, speaker, Date.now(), epoch, { gap });
-    this.emit('partial', { channel, text: '' });
+    const res = this.transcript.addFinal(channel, text, speaker, Date.now(), epoch, { gap, remainingPartial });
+    this.emit('partial', { channel, text: remainingPartial });
     if (!res) return; // echo of the meeting audio picked up by the microphone
     try { this.recall.sync(Date.now()); } catch { /* looking back is a convenience: it must never cost a transcript result */ }
     this.store.appendLive(this.meta.id, { type: 'turn', turn: res.turn });
@@ -347,7 +354,14 @@ class MeetingSession extends EventEmitter {
     const analysis = this._analyse(res.turn);
     if (analysis.mentioned) this.emit('mention', { turn: res.turn });
     if (analysis.fire || analysis.pass) this._scheduleAuto(analysis, res.turn, false);
-    else { if (this.pendingAuto.has(res.turn.id)) this._scheduleAuto(this.pendingAuto.get(res.turn.id).analysis, res.turn, true); }
+    else {
+      const pending = this.pendingAuto.get(res.turn.id);
+      if (pending?.analysis.reason === 'you were mentioned') {
+        // The speaker carried on with a statement before the name call settled.
+        clearTimeout(pending.timer);
+        this.pendingAuto.delete(res.turn.id);
+      } else if (pending) this._scheduleAuto(pending.analysis, res.turn, true);
+    }
   }
 
   // Each turn settles on its own timer: a question in another turn never displaces
@@ -449,7 +463,12 @@ class MeetingSession extends EventEmitter {
     const turns = this.transcript.turns;
     const i = this._indexOf(turn);
     const prev = i > 0 ? turns[i - 1] : null;
-    if (!prev || prev.gap || prev.speakerKey !== turn.speakerKey || turn.t - prev.end >= OPEN_SENTENCE_GAP_MS || /[.?!]["')\]]*\s*$/.test(prev.text)) return body;
+    if (!prev || prev.gap || prev.speakerKey !== turn.speakerKey || turn.t - prev.end >= OPEN_SENTENCE_GAP_MS) return body;
+    // Speech providers can finalise "Hey Samuel." before they hear the question.
+    // Carry just that address across the pause, even when it ends in a full stop.
+    const last = splitSentences(prev.text.slice(-UNFINISHED_CHARS)).at(-1);
+    if (last && isNameCall(last, this.names())) return `${last.replace(/[.?!,\s]+$/, '')}. ${body}`;
+    if (/[.?!]["')\]]*\s*$/.test(prev.text)) return body;
     const m = /^[\s\S]*[.?!]["')\]]*\s+/.exec(prev.text);
     const open = tailFromSentence(m ? prev.text.slice(m[0].length) : prev.text, UNFINISHED_CHARS);
     return `${open} ${body}`;
@@ -658,6 +677,14 @@ class MeetingSession extends EventEmitter {
     const def = Object.prototype.hasOwnProperty.call(ACTIONS, action) ? ACTIONS[action] : null;
     if (!def) throw new Error(`Unknown action: ${String(action)}`);
     if (!this.active || this.stopping) throw new Error('No meeting is running.');
+    if (action === 'say' && !auto) {
+      for (const previous of this.cards.values()) {
+        if (previous.action === 'say' && !previous.auto && previous.status === 'streaming') {
+          this.cancelCard(previous.id, true);
+          this.cards.delete(previous.id);
+        }
+      }
+    }
     const quiet = action === 'proactive'; // shown only once we know it is not a SKIP
     const card = {
       id: ++this.cardSeq, action, label: def.label, auto,
@@ -690,19 +717,84 @@ class MeetingSession extends EventEmitter {
   }
 
   _pendingSayFocus() {
-    const turns = this.transcript && this.transcript.turns;
-    if (!turns || !turns.length) return '';
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const t = turns[i];
-      if (t.gap) continue;
-      if (t.channel === 'me') {
-        if (wordsIn(t.text) <= INTERJECTION_WORDS) continue;
-        return '';
+    if (!this.transcript) return '';
+    // A turn can grow past a later acknowledgement. Its end time is when it was last spoken.
+    const turns = this.transcript.turns.slice(-ASK_MEMORY_TURNS).sort((a, b) => b.end - a.end || b.id - a.id);
+    const acknowledgement = /^(?:(?:ok(?:ay)?|yeah|yep|right|mm[- ]?hm+|uh[- ]?huh|got it|i see|thanks)[\s,.!]*)+$/i;
+    const clauses = [];
+    const collect = text => {
+      const sentences = splitSentences(tailFromSentence(text, ANALYSE_CHARS))
+        .map(s => s.trim()).filter(s => s && s !== '…' && !acknowledgement.test(s));
+      // A speaker may give a question its constraints in the next sentence or two.
+      // Keep those words with the question, unless they explicitly change the subject.
+      const tail = sentences.slice(-3);
+      if (!clauses.length && tail.length > 1) {
+        const ask = tail.findLastIndex(s => classify(s, []).asking);
+        const rest = tail.slice(ask + 1);
+        const changedTopic = /^(?:anyway|moving on|(?:next|another|different|new) (?:topic|question|item)|on (?:another|a different) note|separately)\b/i;
+        if (ask >= 0 && rest.length && !rest.some(s => changedTopic.test(s))) {
+          clauses.push(tail.slice(ask).join(' '));
+          return;
+        }
       }
-      const a = this._analyse(t);
-      return a.question ? tailFromSentence(a.ask, ASK_MAX_CHARS) : '';
+      for (const words of sentences.reverse()) {
+        if (words !== clauses.at(-1)) clauses.push(words);
+        if (clauses.length >= 2) break;
+      }
+    };
+    collect(this.transcript.partials.them || '');
+    for (const turn of turns) {
+      if (clauses.length >= 2 || turn.gap) break;
+      if (acknowledgement.test(turn.text)) continue;
+      if (turn.channel === 'me') break;
+      collect(this._analysisText(turn));
     }
-    return '';
+    const [latest, previous] = clauses;
+    if (!latest) return '';
+    // A qualification needs its question. An independent follow-up or a changed topic stands on its own.
+    const qualifies = /^(?:specifically|especially|in particular|i mean|to clarify|for example|assuming|even if)\b/i.test(latest);
+    const continuation = previous && /\b(?:about|whether|if|with|between|by|regarding|for|the|our|to)\s*$/i.test(previous)
+      && !/^(?:what|why|when|which|who|where|how|can|could|do|does|is|are|should|would)\b/i.test(latest);
+    return tailFromSentence(previous && (qualifies || continuation) ? previous + ' ' + latest : latest, ASK_MAX_CHARS);
+  }
+
+  _speechForSay(card) {
+    const channel = this.streams.them ? 'them' : 'me';
+    const stream = this.streams[channel];
+    if (!stream) return null;
+    const repeated = this.lastSayAt != null && card.startedAt - this.lastSayAt < OPEN_SENTENCE_GAP_MS;
+    this.lastSayAt = card.startedAt;
+    const gated = stream.providerId === 'deepgram' && typeof stream.whenSpeechReady === 'function';
+    const waitForAudio = () => stream.whenSpeechReady(AbortSignal.any([
+      card.abort.signal, AbortSignal.timeout(gated ? 6000 : 30000),
+    ]));
+    // Clip providers and silence-gated Deepgram can account for audio captured before the click.
+    if (stream.whenSpeechReady) {
+      const pending = waitForAudio();
+      if (pending || !gated) return pending;
+    }
+    // A repeat can land just before the first audio frame of the next utterance.
+    if (!repeated && !this.transcript.partials[channel] && !stream.gate?.open) return null;
+    return new Promise((resolve) => {
+      const signal = card.abort.signal;
+      let quiet;
+      const finish = () => {
+        clearTimeout(quiet);
+        clearTimeout(limit);
+        stream.off('partial', settle);
+        stream.off('final', onFinal);
+        signal.removeEventListener('abort', finish);
+        // Speech may have started during the settling interval. Wait for those words once.
+        resolve(gated && !signal.aborted ? waitForAudio() : undefined);
+      };
+      const settle = () => { clearTimeout(quiet); quiet = setTimeout(finish, AUTO_SETTLE_MS); };
+      const limit = setTimeout(finish, AUTO_MAX_WAIT_MS);
+      stream.on('partial', settle);
+      const onFinal = (f) => { if (!f?.remainingPartial) finish(); };
+      stream.on('final', onFinal);
+      signal.addEventListener('abort', finish, { once: true });
+      settle();
+    });
   }
 
   // The transcript block of a request: the recent part, within PROMPT_CHARS. When part of the meeting
@@ -731,10 +823,28 @@ class MeetingSession extends EventEmitter {
   }
 
   async _generate(card, action, params, image, sessionTranscript = this.transcript) {
+    if (action === 'say' && !card.auto && !params.ask && !params.typed && !this.paused) {
+      const pending = this._speechForSay(card);
+      if (pending) {
+        card.statusText = 'Waiting for the latest words';
+        this.emit('card-delta', { id: card.id, statusText: card.statusText });
+        try { await pending; } catch (e) {
+          if (e.name === 'TimeoutError') throw new Error('The latest words are still being transcribed. Try again when they appear.');
+          throw e;
+        }
+        if (card.abort.signal.aborted || this.transcript !== sessionTranscript) return;
+        card.statusText = '';
+        this.emit('card-delta', { id: card.id, statusText: '' });
+      }
+    }
     const s = this.settings.get();
     const def = ACTIONS[action];
     const sinceMs = action === 'catchup' ? Date.now() - (params.minutes || 3) * 60000 : 0;
     const sayFocus = !params.ask && !params.typed && action === 'say' ? this._pendingSayFocus() : '';
+    if (sayFocus && !card.auto) {
+      card.quote = sayFocus;
+      this.emit('card-delta', { id: card.id, quote: card.quote });
+    }
     // Roughly the last 25 minutes of talk; older turns drop off the front, bar the few that relate to the question.
     const transcript = this._transcriptFor(action, params, sinceMs, sayFocus);
 
@@ -768,10 +878,11 @@ class MeetingSession extends EventEmitter {
     }
     const system = systemPrompt({ name: s.me.name, role: s.me.role, profile: this.getProfile(), personality: this.getPersonality(this.personality) });
     // The pinned notes lead the user turn and do not change between questions: Anthropic is told to cache that much (userCacheChars).
-    const { prefix, rest } = userPromptParts({ action, transcript, hits, pinned, params, title: this.meta.autoTitle ? '' : this.meta.title, room: this.room, guard });
+    const { prefix, rest } = userPromptParts({ action, transcript, hits, pinned, params: sayFocus ? { ...params, sayFocus } : params, title: this.meta.autoTitle ? '' : this.meta.title, room: this.room, guard });
     const userText = prefix + rest;
 
     let held = '';
+    let review = null;
     let decided = action !== 'proactive';
     const stale = () => this.transcript !== sessionTranscript || card.status === 'cancelled' || this.cards.get(card.id) !== card;
     const result = await this.llm.streamChat('live', {
@@ -795,6 +906,12 @@ class MeetingSession extends EventEmitter {
           return;
         }
         if (card.skip) return;
+        if (!review && card.visible && (action === 'say' || action === 'answer') && delta.trim()) {
+          // A room turn can keep growing across two short interjections. Mark where the
+          // transcript stood when the first words appeared, even if the model finishes much later.
+          const anchor = sessionTranscript.turns.slice(-3).map(turn => ({ turnId: turn.id, chars: turn.text.length }));
+          review = { id: card.id, at: Date.now(), question: card.quote, anchor };
+        }
         card.text += delta;
         this.emit('card-delta', { id: card.id, delta });
       },
@@ -832,6 +949,15 @@ class MeetingSession extends EventEmitter {
     this.cost.inputTokens += result.usage.input + result.usage.cached;
     this.cost.outputTokens += result.usage.output;
     if (result.cost == null) this.cost.llmKnown = false; else this.cost.llm += result.cost;
+    if (review && card.visible) {
+      review.text = card.text;
+      if (result.truncated) review.partial = true;
+      try { this.store.saveAnswerReview(this.meta, review); }
+      catch {
+        this.unsavedReviews.push(review);
+        if (this.unsavedReviews.length === 1) this.emit('hint', { message: 'Could not save the answer review. Understudy will try again when the meeting ends.' });
+      }
+    }
     this.emit('card-done', this._public(card));
     this.emit('cost', this.costSummary());
     // Old answers are not kept forever.
@@ -868,7 +994,19 @@ class MeetingSession extends EventEmitter {
         // Keep the autosave: it is recovered the next time the app starts.
         result.saveError = `The transcript could not be saved to ${this.store.dir} (${e.message}). A copy is kept and will be recovered the next time Understudy starts.`;
       }
-    } else this.store.endLive(meta.id);
+    }
+    for (const review of this.unsavedReviews.splice(0)) {
+      try { this.store.saveAnswerReview(meta, review); }
+      catch { result.reviewSaveError = 'Some suggested answers could not be saved for review. Check that the Meetings folder is available.'; }
+    }
+    if (!result.turns) {
+      // Another PC can see the suggestions before the transcript syncs. Only the recording PC knows none was captured.
+      try {
+        this.store.markAnswerReviewNoTranscript?.(meta.id, meta.startMs);
+        this.store.endLive(meta.id);
+      }
+      catch { result.reviewSaveError ||= 'The answer review could not be marked as ready. Check that the Meetings folder is available.'; }
+    }
     this.active = false;
     this.stopping = false;
     this.recall = null; // the search index goes with the meeting

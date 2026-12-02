@@ -1,0 +1,194 @@
+<div id="understudy-recorder-preview" class="viz-dotted-background">
+  <section class="us-window" aria-label="Recorder PC mini display">
+    <header class="us-title">
+      <span class="us-mark" aria-hidden="true"><b></b><b></b><b></b><b></b></span>
+      <strong>Understudy Recorder</strong>
+      <button type="button" class="us-min" data-action="minimise" aria-label="Minimise recorder to the taskbar">&#8722;</button>
+    </header>
+    <div class="us-content">
+      <p class="us-status" role="status"><span class="us-dot"></span><span data-field="connection">Connected to MAIN-PC</span></p>
+      <p class="us-detail" data-field="detail">Meeting in progress</p>
+      <div class="us-answer">
+        <p class="us-caption"><span class="us-accent"></span><span data-field="answer-label">Suggested answer</span></p>
+        <p class="us-copy" data-field="recorder-answer">I’d start with a small pilot, watch the error rate, and keep the previous version ready. If the pilot stays healthy, I’d widen the rollout.</p>
+      </div>
+      <div class="us-actions">
+        <button type="button" class="us-primary" data-action="request">What to say</button>
+        <button type="button" class="us-secondary" data-action="quit">Quit recorder</button>
+      </div>
+    </div>
+  </section>
+  <div class="us-launch" hidden>
+    <span data-field="launcher-label"></span>
+    <button type="button" class="us-secondary" data-action="open">Open recorder</button>
+  </div>
+  <section class="us-main" aria-label="Main PC controls">
+    <div class="us-main-head"><span><i data-lucide="monitor" aria-hidden="true"></i>Main PC</span><button type="button" class="us-secondary" data-action="main">Answer</button></div>
+    <p class="us-question" data-field="question">“How would you roll this change out safely?”</p>
+    <p class="us-main-copy" data-field="main-answer"></p>
+  </section>
+  <div class="us-scenario"><label for="us-scenario-select">Preview scenario</label>
+    <select id="us-scenario-select">
+      <option value="live">Live meeting</option><option value="pair">First-time pairing</option>
+      <option value="idle">Waiting for meeting</option><option value="refused">Main PC refused connection</option>
+      <option value="timeout">Connection timed out</option><option value="signedout">Tailscale signed out</option>
+      <option value="mic">Microphone access denied</option>
+    </select>
+  </div>
+  <span class="us-sr" role="status" data-field="announcement"></span>
+</div>
+<style>
+  #understudy-recorder-preview {
+    --us-panel: light-dark(#ffffff,#161920); --us-inset: light-dark(#f5f6fc,#1e2230);
+    --us-ink: light-dark(#191e2a,#f0f1f7); --us-muted: light-dark(#515c73,#b0b8cc);
+    --us-line: light-dark(#d2d7e4,#363d50); --us-brand: light-dark(#394ea7,#aebaff);
+    --us-button: light-dark(#4359ba,#aab8ff); --us-button-ink: light-dark(#ffffff,#121938);
+    --us-ok: light-dark(#267852,#6fd3a8); --us-warn: light-dark(#946100,#f0bd6a);
+    --us-bad: light-dark(#b53431,#ffa09d);
+    display: grid; gap: 14px; justify-items: center; padding: 20px 8px 12px; box-sizing: border-box;
+    font: 14px/1.42 "Segoe UI Variable Text","Segoe UI",Inter,system-ui,sans-serif; color: var(--us-ink);
+  }
+  #understudy-recorder-preview *, #understudy-recorder-preview *::before { box-sizing: border-box; }
+  #understudy-recorder-preview [hidden] { display: none !important; }
+  #understudy-recorder-preview p { margin: 0; }
+  #understudy-recorder-preview .us-window, #understudy-recorder-preview .us-main, #understudy-recorder-preview .us-launch {
+    width: min(100%,410px); background: var(--us-panel); border: 1px solid var(--us-line); border-radius: 12px;
+  }
+  #understudy-recorder-preview .us-window { overflow: hidden; box-shadow: 0 5px 17px light-dark(#232b431a,#00000055); }
+  #understudy-recorder-preview .us-title { display: flex; align-items: center; gap: 9px; padding: 7px 10px 7px 15px; border-bottom: 1px solid var(--us-line); }
+  #understudy-recorder-preview .us-title strong { flex: 1; font-weight: 600; }
+  #understudy-recorder-preview .us-mark { display: inline-flex; align-items: center; justify-content: center; gap: 2px; width: 24px; height: 24px; background: var(--us-inset); border-radius: 6px; }
+  #understudy-recorder-preview .us-mark b { width: 2px; height: 6px; background: var(--us-brand); border-radius: 2px; }
+  #understudy-recorder-preview .us-mark b:nth-child(2) { height: 14px; }
+  #understudy-recorder-preview .us-mark b:nth-child(3) { height: 10px; }
+  #understudy-recorder-preview .us-content { padding: 15px; }
+  #understudy-recorder-preview .us-status, #understudy-recorder-preview .us-caption, #understudy-recorder-preview .us-main-head span { display: flex; align-items: center; gap: 8px; }
+  #understudy-recorder-preview .us-status { font-weight: 600; }
+  #understudy-recorder-preview .us-dot { flex: 0 0 8px; height: 8px; border-radius: 100%; background: var(--us-ok); }
+  #understudy-recorder-preview [data-tone=warn] .us-dot { background: var(--us-warn); }
+  #understudy-recorder-preview [data-tone=error] .us-dot { background: var(--us-bad); }
+  #understudy-recorder-preview .us-detail { margin: 3px 0 12px 16px; color: var(--us-muted); font-size: 12px; overflow-wrap: anywhere; }
+  #understudy-recorder-preview .us-answer { border-radius: 8px; background: var(--us-inset); padding: 12px 14px 14px; }
+  #understudy-recorder-preview .us-caption { color: var(--us-brand); font-size: 12px; font-weight: 600; }
+  #understudy-recorder-preview .us-accent { width: 14px; height: 2px; background: currentColor; }
+  #understudy-recorder-preview .us-copy { margin-top: 6px; font-size: 16px; line-height: 1.5; }
+  #understudy-recorder-preview .us-actions, #understudy-recorder-preview .us-main-head, #understudy-recorder-preview .us-launch, #understudy-recorder-preview .us-scenario { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  #understudy-recorder-preview .us-actions { margin-top: 12px; }
+  #understudy-recorder-preview button, #understudy-recorder-preview select { font: inherit; border-radius: 6px; }
+  #understudy-recorder-preview button { min-height: 32px; padding: 5px 11px; }
+  #understudy-recorder-preview button:disabled { opacity: .55; }
+  #understudy-recorder-preview button:enabled:hover { filter: brightness(.92); }
+  #understudy-recorder-preview .us-secondary, #understudy-recorder-preview select { color: var(--us-ink); background: var(--us-panel); border: 1px solid var(--us-line); }
+  #understudy-recorder-preview .us-primary { font-weight: 600; color: var(--us-button-ink); background: var(--us-button); border: 1px solid transparent; }
+  #understudy-recorder-preview .us-min { background: transparent; color: var(--us-muted); border: 0; min-width: 32px; }
+  #understudy-recorder-preview .us-launch, #understudy-recorder-preview .us-main { padding: 11px 14px; }
+  #understudy-recorder-preview .us-main-head span { font-weight: 600; }
+  #understudy-recorder-preview .us-main-head svg { width: 15px; height: 15px; }
+  #understudy-recorder-preview .us-question { margin-top: 5px; }
+  #understudy-recorder-preview .us-main-copy { margin-top: 6px; color: var(--us-muted); font-size: 13px; }
+  #understudy-recorder-preview .us-scenario { width: min(100%,410px); justify-content: flex-start; color: var(--us-muted); font-size: 12px; }
+  #understudy-recorder-preview select { padding: 4px 6px; max-width: 100%; }
+  #understudy-recorder-preview .us-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  @media (pointer: coarse) { #understudy-recorder-preview button, #understudy-recorder-preview select { min-height: 44px; } }
+</style>
+<script>
+(() => {
+  const root = document.getElementById('understudy-recorder-preview');
+  const field = name => root.querySelector('[data-field="' + name + '"]');
+  const action = name => root.querySelector('[data-action="' + name + '"]');
+  const selector = root.querySelector('select');
+  const suggested = 'I’d start with a small pilot, watch the error rate, and keep the previous version ready. If the pilot stays healthy, I’d widen the rollout.';
+  const cases = {
+    live: ['Connected to MAIN-PC', 'Meeting in progress', 'ok'],
+    pair: ['Waiting for approval on MAIN-PC', 'Found MAIN-PC on Tailscale. Allow RECORDER-PC on the main PC to pair once.', 'warn'],
+    idle: ['Connected to MAIN-PC', 'Paired and ready. Start a meeting on MAIN-PC.', 'ok'],
+    refused: ['MAIN-PC refused the connection', 'ECONNREFUSED. Open Understudy on MAIN-PC and check that Other PC is enabled.', 'error'],
+    timeout: ['Connection to MAIN-PC timed out', 'ETIMEDOUT. Check that MAIN-PC is awake and reachable on Tailscale.', 'error'],
+    signedout: ['Tailscale is signed out', 'Open Tailscale on the recorder PC and sign in.', 'error'],
+    mic: ['Windows denied microphone access', 'Connected to MAIN-PC. Allow desktop apps to use the microphone in Windows Settings.', 'error']
+  };
+  let scenario = 'live', windowState = 'open', answer = suggested, writing = false, timer = 0;
+  const hasMeeting = () => scenario === 'live' || scenario === 'mic';
+  function draw() {
+    const [status, detail, tone] = cases[scenario];
+    const active = hasMeeting();
+    selector.value = scenario;
+    root.querySelector('.us-window').hidden = windowState !== 'open';
+    root.querySelector('.us-launch').hidden = windowState === 'open';
+    field('launcher-label').textContent = windowState === 'minimised' ? 'Taskbar · Understudy Recorder' : 'Recorder is off';
+    action('open').textContent = windowState === 'minimised' ? 'Restore recorder' : 'Launch recorder';
+    field('connection').textContent = status;
+    field('detail').textContent = detail;
+    root.querySelector('.us-window').dataset.tone = tone;
+    root.querySelector('.us-answer').hidden = !active;
+    field('answer-label').textContent = writing ? 'Receiving answer from MAIN-PC' : 'Suggested answer';
+    field('recorder-answer').textContent = answer || (writing ? 'Waiting for the first words…' : 'Ready for your question.');
+    action('request').disabled = !active || writing;
+    action('main').textContent = scenario === 'pair' ? 'Allow recorder' : scenario === 'idle' ? 'Start sample meeting' : 'Answer';
+    action('main').disabled = writing || (!active && scenario !== 'pair' && scenario !== 'idle') || (scenario === 'pair' && windowState === 'off');
+    field('question').textContent = scenario === 'pair' ? 'RECORDER-PC wants to pair with this PC.' : scenario === 'idle' ? 'Recorder paired. Waiting for a meeting.' : active ? '“How would you roll this change out safely?”' : 'Waiting for the recorder to reconnect.';
+    field('main-answer').hidden = !active;
+    field('main-answer').textContent = answer || (writing ? 'Preparing answer…' : 'Ready for your question.');
+  }
+  function saveChoice() {
+    window.openai?.setWidgetState?.({ modelContent: { scenario }, privateContent: { windowState } })?.catch(() => {});
+  }
+  function changeScenario(value) {
+    clearInterval(timer);
+    scenario = Object.hasOwn(cases, value) ? value : 'live';
+    writing = false;
+    answer = '';
+    draw();
+  }
+  function requestAnswer() {
+    if (!hasMeeting() || writing) return;
+    writing = true;
+    answer = '';
+    draw();
+    field('announcement').textContent = 'Answer requested from MAIN-PC.';
+    const words = suggested.split(' ');
+    let count = 0;
+    timer = setInterval(() => {
+      count = Math.min(words.length, count + 3);
+      answer = words.slice(0, count).join(' ');
+      if (count === words.length) {
+        clearInterval(timer);
+        writing = false;
+        field('announcement').textContent = 'Suggested answer ready. ' + suggested;
+      }
+      draw();
+    }, 150);
+  }
+  action('request').addEventListener('click', requestAnswer);
+  action('main').addEventListener('click', () => {
+    if (scenario === 'pair' || scenario === 'idle') {
+      changeScenario(scenario === 'pair' ? 'idle' : 'live');
+      saveChoice();
+    } else requestAnswer();
+  });
+  function showWindow(state) {
+    windowState = state;
+    draw();
+    (state === 'open' ? action('minimise') : action('open')).focus();
+    saveChoice();
+  }
+  action('minimise').addEventListener('click', () => showWindow('minimised'));
+  action('quit').addEventListener('click', () => showWindow('off'));
+  action('open').addEventListener('click', () => showWindow('open'));
+  selector.addEventListener('change', () => {
+    windowState = 'open';
+    changeScenario(selector.value);
+    saveChoice();
+  });
+  function restore(snapshot) {
+    if (!snapshot || !Object.hasOwn(cases, snapshot.modelContent?.scenario)) return;
+    const savedWindow = snapshot.privateContent?.windowState;
+    windowState = ['open','minimised','off'].includes(savedWindow) ? savedWindow : 'open';
+    if (scenario !== snapshot.modelContent.scenario) changeScenario(snapshot.modelContent.scenario);
+    else draw();
+  }
+  draw();
+  restore(window.openai?.widgetState);
+  window.addEventListener('openai:set_globals', event => { if (event.detail?.globals?.widgetState) restore(event.detail.globals.widgetState); });
+})();
+</script>

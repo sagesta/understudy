@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 
-function createRemoteConfig({ settings, clipboard, randomBytes = crypto.randomBytes, setTimeout: later = setTimeout }) {
+function createRemoteConfig({ settings, clipboard, randomBytes = crypto.randomBytes, setTimeout: later = setTimeout, onTokenChanged = () => {} }) {
   const replaceToken = () => {
     const value = randomBytes(24).toString('base64url');
     settings.setSecret('remoteToken', value);
@@ -16,7 +16,7 @@ function createRemoteConfig({ settings, clipboard, randomBytes = crypto.randomBy
   };
   return {
     info, token,
-    newToken() { replaceToken(); return { hasToken: true }; },
+    newToken() { onTokenChanged(replaceToken()); return { hasToken: true }; },
     copySettings() {
       const { address } = info();
       if (!address) return false;

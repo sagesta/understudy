@@ -109,11 +109,11 @@ class Transcript {
   // connection, so "Speaker 1" in two epochs is not assumed to be one person.
   // `gap` marks a note that speech was skipped: it is always a turn of its own, never merges
   // either way, takes the channel's default label and is not a voice.
-  addFinal(channel, text, speaker, at = Date.now(), epoch = '0.0', { gap = false } = {}) {
+  addFinal(channel, text, speaker, at = Date.now(), epoch = '0.0', { gap = false, remainingPartial = '' } = {}) {
     // One line: a provider that sends newlines must not be able to start a fake heading or turn in the saved file.
     const clean = String(text || '').replace(/\s+/g, ' ').trim();
     if (!clean) return null;
-    this.partials[channel] = '';
+    this.partials[channel] = remainingPartial;
     if (gap) {
       const label = channel === 'me' ? this.myLabel : 'Them';
       const turn = { id: ++this._seq, t: at, end: at, channel, speaker: label, speakerKey: `gap:${channel}`, label, text: clean, gap: true };

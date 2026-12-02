@@ -189,7 +189,7 @@ test('prompt: the answer task line is byte-identical for ordinary text', () => {
   const attr = (t) => String(t || '').replace(/["\r\n]+/g, ' ').replace(/[<>]/g, '');
   const asks = ["What's our plan for the 2.4 release, and who's on it?", 'Should we pin GitHub Actions by SHA or tag?', 'Ade, how many clusters are on Kyverno (roughly)?', 'It costs $5 & 20% more; is that ok - or not?', 'Wie läuft das mit dem Release? Gut — oder?', 'a < b and c > d', 'Ask about the file system and the documents folder, my files, past meetings, my transcript.'];
   for (const ask of asks) {
-    for (const p of [{ speaker: 'Speaker 2', target: 'room' }, { speaker: 'Priya Nair', reason: 'you were mentioned', target: 'you' }, { speaker: '', target: 'other', addressee: 'Sam' }, { speaker: "O'Neil", target: 'other' }, { target: 'room' }]) {
+    for (const p of [{ speaker: 'Speaker 2', target: 'room' }, { speaker: 'Priya Nair', reason: 'question to you', target: 'you' }, { speaker: '', target: 'other', addressee: 'Sam' }, { speaker: "O'Neil", target: 'other' }, { target: 'room' }]) {
       const args = { ask, reason: 'question', ...p };
       const was = old(args, (t) => attr(t));
       const now = ACTIONS.answer.task(args);

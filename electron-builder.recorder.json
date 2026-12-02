@@ -10,6 +10,7 @@
   "files": [
     "src/main/recorder-entry.js",
     "src/main/recorder-mode.js",
+    "src/main/recorder-pairing.js",
     "src/main/remote-link.js",
     "src/renderer/capture.html",
     "src/renderer/capture.js",

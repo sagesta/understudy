@@ -24,6 +24,9 @@ function worthALook(name, event = 'rename') {
   const parts = name.split(/[\\/]/);
   const leaf = parts.pop();
   if (!leaf || parts.some((p) => p.startsWith('.'))) return false;
+  if (parts[0] === 'Answer Reviews') {
+    return parts.length === 1 && /^meeting-[A-Za-z0-9_-]{1,48}\.jsonl$/.test(leaf);
+  }
   if (DAY.test(leaf)) return event === 'rename';
   return /\.md$/i.test(leaf) && !leaf.startsWith('_') && !isJunk(leaf);
 }

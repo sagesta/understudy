@@ -16,6 +16,10 @@ const { inert } = require('../prompts');
 const EXTS = new Set(['.md', '.markdown', '.mdx', '.txt', ...DIAGRAM_EXTS]);
 const IMAGES = new Set(IMAGE_EXTS);
 const baseName = (file) => path.basename(file, path.extname(file)).replace(/[.]drawio$/i, '');   // "a.drawio.xml" is called "a"
+function sourceName(src, file) {
+  return path.join(src.label || path.basename(src.dir), path.relative(src.dir, file))
+    .split(path.sep).map(part => redactSecrets(part).text).join(path.sep);
+}
 const wanted = (name) => EXTS.has(path.extname(name).toLowerCase()) || !!diagramKind(name);
 const isImage = (name) => IMAGES.has(path.extname(name).toLowerCase());
 const SKIP_DIRS = new Set(['node_modules', '.git', '.obsidian', '.trash', '.venv', 'dist', 'build']);
@@ -54,6 +58,10 @@ function buildSources({ folders = [], includeMeetings = true, meetingsDir = '', 
   for (const dir of own) { if (seen.has(pathKey(dir))) continue; seen.add(pathKey(dir)); src.push({ dir, label: path.basename(dir), kind: 'work' }); }
   if (meetings) src.push(meetings);
   if (notes) src.push(notes);
+  if (!meetings && meetingsDir) {
+    return src.filter((s) => !within(meetingsDir, s.dir)).map((s) =>
+      within(s.dir, meetingsDir) ? { ...s, excludeDir: meetingsDir } : s);
+  }
   return src;
 }
 // Large compilations are fine. Only something that is clearly not a notes file
@@ -68,7 +76,7 @@ const PINNED_MAX_CHARS = 80000; // about 20 thousand tokens: what a folder marke
 const tick = () => new Promise((r) => setImmediate(r));
 
 // `images`: pictures are listed too (only when something is there to read them).
-async function walk(dir, out, skipped, images = false) {
+async function walk(dir, out, skipped, images = false, excludeDir = '') {
   let entries;
   try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { skipped.push({ file: dir, reason: e.code || e.message }); return; }
   for (const e of entries) {
@@ -76,7 +84,7 @@ async function walk(dir, out, skipped, images = false) {
     if (e.isDirectory()) {
       // The app's own "Issues" folder (problem reports, see issues.js) sits next to Notes and Meetings: it is never knowledge.
       if (isSkippedDir(e.name) || (/^issues$/i.test(e.name) && entries.some((x) => x.isDirectory() && /^(?:notes|meetings)$/i.test(x.name)))) continue;
-      await walk(full, out, skipped, images);
+      if (!excludeDir || !samePath(full, excludeDir)) await walk(full, out, skipped, images, excludeDir);
     } else if (e.isFile() && (wanted(e.name) || (images && isImage(e.name))) && !e.name.startsWith('_') && !isJunk(e.name)) {
       out.push(full);   // files starting with "_" are generated digests
     }
@@ -153,7 +161,7 @@ class Library {
     for (const src of sources) {
       if ((src.kind === 'meeting' || src.optional) && !fs.existsSync(src.dir)) continue;
       const list = [];
-      await walk(src.dir, list, skipped, Boolean(reader) && (src.kind || 'work') === 'work');
+      await walk(src.dir, list, skipped, Boolean(reader) && (src.kind || 'work') === 'work', src.excludeDir);
       for (const file of list) {
         const k = pathKey(file);
         const have = found.get(k);
@@ -169,7 +177,7 @@ class Library {
       batch.forEach(({ file, src }, n) => {
         const st = stats[n];
         if (st.error) { skipped.push({ file, reason: st.error.code || st.error.message }); return; }
-        present.set(file, { src, st, rel: path.join(src.label || path.basename(src.dir), path.relative(src.dir, file)) });
+        present.set(file, { src, st, rel: sourceName(src, file) });
       });
     }
 
@@ -292,7 +300,7 @@ class Library {
     const file = presentByKey.get(pathKey(sibling)) || sibling;
     const seen = present.get(file);
     const of = seen ? seen.src : src;
-    const rel = seen ? seen.rel : path.join(src.label || path.basename(src.dir), path.relative(src.dir, file));
+    const rel = seen ? seen.rel : sourceName(src, file);
     let st;
     try { st = await fsp.stat(file); } catch { return; }
     const sig = `${st.size}:${Math.round(st.mtimeMs)}`;
@@ -363,7 +371,9 @@ class Library {
     // What is indexed from one file may not be much longer than the file. Lists written after diagram fences are
     // limited to a quarter of a slice (see describeFences); this is the guard behind it, and it covers pictures too.
     const cap = described ? Infinity : Math.ceil(text.length * 1.5) + 65536;
-    let headings, first = true, hitCap = false;
+    base = redactSecrets(base).text;
+    if (startHeadings) startHeadings = startHeadings.map((h) => redactSecrets(h).text);
+    let fallbackHeading = '', headings, first = true, hitCap = false;
     for (const piece of slices(text)) {
       if (info.chars > cap) break;
       if (this.totalChars + info.chars >= this.maxLibraryChars || this.index.size >= this.maxLibraryChunks) { hitCap = true; break; }
@@ -375,6 +385,7 @@ class Library {
       info.redacted += clean.count;
       info.chars += clean.text.length;
       const cs = chunkMarkdown(clean.text, first ? (startHeadings ? { noFrontmatter: true, startHeadings } : {}) : { noFrontmatter: true, startHeadings: headings });
+      if (!cs.length && !info.docs.length && !fallbackHeading) fallbackHeading = (clean.text.match(/^#{1,6}\s+(.+?)\s*#*\s*$/m) || [])[1] || '';
       first = false;
       if (cs.length) headings = cs[cs.length - 1].headings;
       for (const c of cs) {
@@ -392,7 +403,7 @@ class Library {
     }
     if (!info.docs.length) {   // a note that is only a title is still findable by it
       if (hitCap) return 'library size limit reached';
-      const h = (text.match(/^#{1,6}\s+(.+?)\s*#*\s*$/m) || [])[1];
+      const h = fallbackHeading;
       const doc = this.index.add(tokenize(`${base} ${h || ''} ${base} ${h || ''}`));
       this.chunks[doc] = { file, rel, kind, headings: h ? [h] : [], text: h || base };
       info.docs.push(doc);
@@ -420,7 +431,7 @@ class Library {
       for (const d of info.docs) {
         const c = this.chunks[d];
         if (!c) continue;
-        const base = baseName(c.file);
+        const base = redactSecrets(baseName(c.file)).text;
         const head = c.headings.join(' ');
         const n = index.add(tokenize(`${base} ${head} ${base} ${head} ${c.text}`));
         chunks[n] = c; docs.push(n);
@@ -542,13 +553,18 @@ class Library {
   }
 
   // Whether a change reported by the watcher (a path under a source folder) can matter to the index.
-  _worthALook(name) {
+  _worthALook(name, event, root) {
     if (!name) return true;
     const parts = String(name).split(/[\\/]/);
     const leaf = parts.pop();
     if (parts.some(isSkippedDir)) return false;   // Google Drive's temporary folders, .git, node_modules, ...
-    if (!leaf || leaf.startsWith('_') || isJunk(leaf)) return false;               // a sync client's scratch file is not a change to a note
-    return wanted(leaf) || (Boolean(this.imageReader) && isImage(leaf));
+    if (!leaf || isJunk(leaf)) return false;
+    if (!leaf.startsWith('_') && (wanted(leaf) || (this.imageReader && isImage(leaf)))) return true;
+    if (event !== 'rename' || isSkippedDir(leaf)) return false;
+    const moved = path.join(root, String(name));
+    try { return fs.statSync(moved).isDirectory(); } catch { /* a removed directory may still have indexed files */ }
+    for (const file of this.files.keys()) if (within(moved, file)) return true;
+    return false;
   }
 
   // One timer for "look again soon": a watcher event always (re)starts it with the short delay; the wait for
@@ -569,8 +585,8 @@ class Library {
     for (const src of [...this.folders].sort((a, b) => String(a.dir).length - String(b.dir).length)) {
       if (covered.some((d) => within(d, src.dir))) continue;
       try {
-        const w = fs.watch(src.dir, { recursive: true }, (_ev, name) => {
-          if (this._worthALook(name)) this._schedule(2500);
+        const w = fs.watch(src.dir, { recursive: true }, (event, name) => {
+          if (this._worthALook(name, event, src.dir)) this._schedule(2500);
         });
         w.on('error', () => {});
         this.watchers.push(w);

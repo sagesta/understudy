@@ -9,7 +9,7 @@ const { mockLlm, mockDeepgram } = require('../mocks');
 const { wavToPcm16, pcm16ToWav } = require('../../src/main/stt/wav');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const [speechWav, outDir = path.join(os.tmpdir(), 'understudy-e2e')] = process.argv.slice(2);
+const [speechWav, outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'understudy-e2e-'))] = process.argv.slice(2);
 
 // Chromium loops the fake microphone file on some platforms (Windows does).
 // A clip with only a short pause at its end then never lets the voice gate
@@ -31,14 +31,28 @@ function withTrailingSilence(file, dir, seconds = 3) {
   const work = path.join(data, 'work'); fs.mkdirSync(work);
   fs.writeFileSync(path.join(work, 'secrets-rotation.md'), '# Secrets rotation\nStatic secrets rotate every 30 days through the pipeline. Database credentials are dynamic, issued by Vault with a 24 hour TTL.\n');
   fs.writeFileSync(path.join(work, 'image-scanning.md'), '# Image scanning\nEvery image is scanned with Trivy in the build stage. Critical CVEs fail the pipeline.\n');
+  const firstQuestion = 'Can you walk us through how the deployment pipeline handles secrets rotation?';
+  const nextQuestion = 'And what happens if the rotation job fails?';
+  const nextAnswer = 'Pause the rollout and investigate the failed rotation job.';
+  const reviewReason = 'The question asks what the pipeline does on failure. The suggestion gives advice without saying how the pipeline behaves.';
+  const speech = [firstQuestion];
   const llm = await mockLlm((body) => {
     const user = JSON.stringify(body.messages || '');
+    if (JSON.stringify(body.system || '').includes('Review the relevance of Understudy')) {
+      const content = body.messages.at(-1).content;
+      const records = JSON.parse(content.map(block => block.text).join(''));
+      return JSON.stringify(records.map(record => record.question === nextQuestion
+        ? { id: record.id, verdict: 'missed', reason: reviewReason, improvement: 'Explain the failure behaviour if known, or offer to check the runbook.' }
+        : { id: record.id, verdict: 'onPoint', reason: 'It explains how secrets rotate in the pipeline.', improvement: '' }));
+    }
     if (user.includes('Write the notes in Markdown')) return 'TITLE: Pipeline secrets rotation\n\n## Summary\nWalked through how secrets rotation works in the deployment pipeline.\n\n## Decisions\n- Keep the 30 day rotation.\n\n## Action items\n### Mine\n- [ ] Share the rotation runbook (due: not stated)\n### Others\nNone recorded.\n\n## Open questions\nNone.\n\n## Notable details\n- Vault issues database credentials with a 24 hour TTL.\n\n## Follow-up message\nThanks all. We keep the 30 day rotation; I will share the runbook.';
     if (user.includes('Write a profile')) return '## Role and scope\nAde owns the deployment pipeline and its security controls.\n\n## Standing positions\nNo long-lived static keys.';
     if (user.includes('single word: ready')) return 'ready';
+    const content = body.messages?.at(-1)?.content;
+    if (Array.isArray(content) && content.some(block => block.text?.includes('The latest words to respond to were: "' + nextQuestion + '"'))) return nextAnswer;
     return { text: 'Static secrets rotate every 30 days through the pipeline, and database credentials are dynamic from Vault.\n\n- Vault issues them with a **24 hour TTL**, so there is nothing long-lived to leak.\n- Rotation runs as a pipeline stage, not by hand.\n\nVerify: the exact rotation day for the payments service.', delayMs: 150 };
   });
-  const dg = await mockDeepgram(['Can you walk us through how the deployment pipeline handles secrets rotation?', 'And what happens if the rotation job fails?']);
+  const dg = await mockDeepgram(speech, { acknowledgeSilence: true });
   fs.mkdirSync(path.join(data, 'ud'));
   fs.writeFileSync(path.join(data, 'ud', 'settings.json'), JSON.stringify({
     me: { name: 'Ade', role: 'DevSecOps engineer' },
@@ -54,6 +68,11 @@ function withTrailingSilence(file, dir, seconds = 3) {
     executablePath: require('electron'),
     args: [path.join(__dirname, '..', '..'), '--no-sandbox', ...(process.env.E2E_SCALE ? [`--force-device-scale-factor=${process.env.E2E_SCALE}`] : [])],
     env: { ...process.env, UNDERSTUDY_DATA_DIR: path.join(data, 'ud'), UNDERSTUDY_STT_URL: dg.url, UNDERSTUDY_FAKE_AUDIO: wav, ANTHROPIC_BASE_URL: '' },
+  });
+  // Exercise the screen-answer flow with a synthetic image in the local model fixture.
+  await app.evaluate(({ desktopCapturer, nativeImage }) => {
+    const image = nativeImage.createFromBitmap(Buffer.alloc(16 * 16 * 4, 255), { width: 16, height: 16 });
+    desktopCapturer.getSources = async () => [{ display_id: 'fixture', thumbnail: image }];
   });
   const logs = [];
   app.on('console', (m) => logs.push(`[main] ${m.text()}`));
@@ -109,6 +128,18 @@ function withTrailingSilence(file, dir, seconds = 3) {
   w = await windows();
   const overlay = w['overlay.html'];
   if (!overlay) throw new Error('overlay window did not open');
+  const mainWindow = await app.browserWindow(main);
+  const deadline = Date.now() + 8000;
+  while (!await mainWindow.evaluate((win) => win.isMinimized()) && Date.now() < deadline) await sleep(100);
+  if (!await mainWindow.evaluate((win) => win.isMinimized())) {
+    throw new Error('The meeting overlay opened without minimising the main window.');
+  }
+  await overlay.evaluate(() => window.api.invoke('app:show'));
+  const restoreDeadline = Date.now() + 5000;
+  while (await mainWindow.evaluate((win) => win.isMinimized()) && Date.now() < restoreDeadline) await sleep(100);
+  if (await mainWindow.evaluate((win) => win.isMinimized())) throw new Error('Opening the main app did not restore the window.');
+  await main.evaluate(() => window.api.invoke('overlay:toggle', true));
+  if (await mainWindow.evaluate((win) => win.isMinimized())) throw new Error('Showing the same overlay minimised the restored main window again.');
   watch(overlay, 'overlay');
   await overlay.waitForSelector('#tr-lines .turn:not(.live)', { timeout: 20000 });
   result.steps.firstTurn = await overlay.textContent('#tr-lines .turn:not(.live)');
@@ -117,16 +148,26 @@ function withTrailingSilence(file, dir, seconds = 3) {
   // Microphone-only is treated as an in-person meeting, so the question that
   // was just heard should be answered without anyone pressing anything.
   await overlay.waitForSelector('.card.done', { timeout: 8000 });
+  result.steps.firstAnswerLatency = await overlay.locator('.card.done .time').first().textContent();
   result.steps.autoCardLabel = await overlay.textContent('.card.done .label');
   result.steps.autoCardQuote = await overlay.textContent('.card.done .quote');
+  await overlay.getByRole('radio', { name: 'On request', exact: true }).click();
   await overlay.click('#actions button[data-action=say]');
-  await overlay.waitForFunction(() => document.querySelectorAll('.card.done').length >= 2, null, { timeout: 8000 });
+  await overlay.waitForSelector('.card.latest.done .label:text-is("What to say")', { timeout: 12000 });
   result.steps.card = await overlay.textContent('.card.latest .body');
+  result.steps.manualQuote = await overlay.textContent('.card.latest .quote', { timeout: 3000 });
+  if (result.steps.manualQuote !== firstQuestion) throw new Error('The first manual answer quoted the wrong question.');
   result.steps.cardFiles = await overlay.textContent('.card.latest .foot');
   result.steps.foldedCards = await overlay.locator('.card.folded').count();
+  speech.push(nextQuestion);
+  await overlay.locator('#tr-lines .turn').filter({ hasText: nextQuestion }).first().waitFor({ timeout: 20000 });
+  await overlay.click('#actions button[data-action=say]');
+  await overlay.locator('.card.latest.done .quote').filter({ hasText: nextQuestion }).waitFor({ timeout: 12000 });
+  result.steps.followupAnswer = await overlay.textContent('.card.latest .body');
+  if (!result.steps.followupAnswer.includes(nextAnswer)) throw new Error('The second click reused the answer to the previous question.');
   await overlay.fill('#ask', 'what is the TTL on database credentials?');
   await overlay.press('#ask', 'Enter');
-  await overlay.waitForFunction(() => document.querySelectorAll('.card.done').length >= 3, null, { timeout: 8000 });
+  await overlay.waitForSelector('.card.latest.done .label:text-is("Asked")', { timeout: 8000 });
   await overlay.click('#actions button[data-action=screen]');
   await sleep(1500);
   result.steps.cardsAfterScreen = await overlay.locator('.card').count();
@@ -143,16 +184,54 @@ function withTrailingSilence(file, dir, seconds = 3) {
   await overlay.click('#pause'); await sleep(2500);
   result.steps.resumedSends = dg.stats.bytes > paused;
   result.steps.sentBeforePause = before;
+  const roomFollowup = 'Let us hold the release until we know the rotation succeeded.';
+  speech.push(roomFollowup);
+  await overlay.locator('#tr-lines .turn:not(.live)').filter({ hasText: roomFollowup }).first().waitFor({ timeout: 20000 });
 
   // End: file written, notes generated, meetings page shows it.
   await overlay.click('#stop'); await overlay.click('#stop'); // the second click confirms
-  await main.waitForSelector('.doc h3', { timeout: 15000 });
+  await main.waitForSelector('.doc h3', { timeout: 15000 }).catch(async (error) => {
+    const state = await main.locator('body').innerText();
+    throw new Error(error.message + '\nMeeting UI: ' + state.slice(-1800) + '\n' + logs.slice(-8).join('\n'));
+  });
   await main.waitForFunction(() => document.querySelector('.detail h1') && document.querySelector('.detail h1').textContent.includes('Pipeline secrets rotation'), null, { timeout: 15000 });
   await sleep(400);
   await main.screenshot({ path: path.join(outDir, '6-meeting.png') });
+  await main.click('.toolbar .seg button:has-text("Answer review")');
+  const reviewed = main.locator('.review-entry').filter({ hasText: nextAnswer });
+  await reviewed.getByText(nextQuestion, { exact: true }).waitFor();
+  await reviewed.getByText(reviewReason, { exact: true }).waitFor();
+  await reviewed.getByText('What the room said next', { exact: true }).click();
+  await reviewed.getByText(roomFollowup, { exact: true }).waitFor();
+  await main.screenshot({ path: path.join(outDir, '6c-answer-review.png') });
+  // A second PC can sync only the assessment file while this meeting remains open.
+  const reviewDir = path.join(data, 'Meetings', 'Answer Reviews');
+  const reviewFile = path.join(reviewDir, fs.readdirSync(reviewDir).find(name => /^meeting-.*\.jsonl$/.test(name)));
+  const syncedReason = 'The reply gives advice but misses the question about failure handling.';
+  const originalReview = fs.readFileSync(reviewFile, 'utf8');
+  if (!originalReview.includes(reviewReason)) throw new Error('The fixture assessment was not saved.');
+  fs.writeFileSync(reviewFile, originalReview.replace(reviewReason, syncedReason));
+  await reviewed.getByText(syncedReason, { exact: true }).waitFor({ timeout: 12000 });
+  await main.getByRole('button', { name: 'Answer history', exact: true }).click();
+  const historyRow = main.locator('.review-meeting').filter({ hasText: 'Pipeline secrets rotation' });
+  await historyRow.getByText(/1 missed the point/).waitFor();
+  await historyRow.click();
+  await reviewed.getByText(syncedReason, { exact: true }).waitFor();
+  result.steps.answerReview = 'Claude assessed the saved suggestion automatically and its feedback reopened from history.';
   await main.click('.toolbar .seg button:has-text("Transcript")');
   await sleep(300);
   await main.screenshot({ path: path.join(outDir, '6b-transcript.png') });
+  if (process.env.E2E_SYSTEM !== '1') {
+    const pill = main.locator('.speaker-pill').first();
+    const original = (await pill.textContent()).trim();
+    await pill.click();
+    const edit = main.getByRole('textbox', { name: 'Speaker name' });
+    await edit.fill('Ade'); await edit.press('Enter');
+    await main.locator('.speaker-pill[aria-label="Rename Ade"]').waitFor();
+    await main.locator('.transcript .who[aria-label="Rename Ade"]').first().click();
+    await edit.fill(original); await edit.press('Enter');
+    await main.locator('.speaker-pill').filter({ hasText: original }).waitFor();
+  }
   await main.fill('.searchbox input', 'rotation');
   await main.waitForSelector('.list .snip', { timeout: 5000 });
   result.steps.searchHits = await main.locator('.list .item').count();
@@ -169,7 +248,7 @@ function withTrailingSilence(file, dir, seconds = 3) {
   await main.click('#navitems button[data-page=meetings]');
   await sleep(500);
   await main.screenshot({ path: path.join(outDir, '9-meeting-light.png') });
-  const day = fs.readdirSync(path.join(data, 'Meetings'))[0];
+  const day = fs.readdirSync(path.join(data, 'Meetings')).find((name) => /^\d{4}-\d{2}-\d{2}$/.test(name));
   result.steps.files = fs.readdirSync(path.join(data, 'Meetings', day));
   result.steps.fileHead = fs.readFileSync(path.join(data, 'Meetings', day, result.steps.files.find((f) => !f.startsWith('_'))), 'utf8').slice(0, 420);
   result.steps.uploadConfirm = dialogs[0];

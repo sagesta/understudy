@@ -24,7 +24,7 @@ function fixture(t, { port = 0, now, drainMs = 5, micRemote = false, roomRemote 
   const audio = [], hints = [], statuses = [], states = [];
   const session = new EventEmitter();
   session.pushAudio = (...args) => audio.push(args);
-  const rig = { audio, hints, statuses, states };
+  const rig = { audio, hints, statuses, states, gaps: [], levels: [] };
   rig.bridge = createBridge({ session, micRemote, roomRemote, remoteConfig: { token: () => TOKEN },
     settings: { get: () => ({ remote: { enabled: true, host: '127.0.0.1', port } }) }, now, ...(drainMs === null ? {} : { drainMs }),
     createListener(options) {
@@ -36,6 +36,8 @@ function fixture(t, { port = 0, now, drainMs = 5, micRemote = false, roomRemote 
         return address;
       } };
     },
+    onTranscriptGap: (channel, text) => rig.gaps.push([channel, text]),
+    onRoomLevel: (peak) => rig.levels.push(peak),
     onHint: (hint) => hints.push(hint), onCaptureStatus: (state) => statuses.push(state), onState: (state) => states.push(state)
   });
   t.after(() => rig.bridge.close());
@@ -58,6 +60,49 @@ async function fence(rig, peer) {
   await until(() => rig.statuses.length > before);
 }
 
+test('recorder outages record their duration once and skip time spent paused', async (t) => {
+  let time = 1000;
+  const rig = fixture(t, { now: () => time });
+  await rig.bridge.open();
+  rig.bridge.setWanted('recording');
+  time += 18000;
+  rig.callbacks.onState('connected');
+  rig.callbacks.onGap('them', 180);
+  rig.callbacks.onAudio('them', samples());
+  assert.deepEqual(rig.gaps, [['them', '[Recorder disconnected for about 18 seconds. Audio from the other PC is missing.]']]);
+  rig.callbacks.onState('disconnected');
+  time += 2000;
+  rig.bridge.setWanted('paused');
+  time += 60000;
+  rig.callbacks.onState('connected');
+  assert.equal(rig.gaps.length, 2);
+  assert.match(rig.gaps[1][1], /about 2 seconds/);
+});
+
+test('a missing input marks only that stream until audio returns or the meeting pauses', async (t) => {
+  let time = 1000;
+  const rig = fixture(t, { now: () => time, micRemote: true }); await rig.bridge.open();
+  rig.callbacks.onState('connected'); rig.bridge.setWanted('recording');
+  rig.callbacks.onStatus({ state: 'lost', channel: 'me' }); time += 3000;
+  rig.callbacks.onAudio('them', samples()); rig.callbacks.onStatus({ state: 'error', channel: 'me' });
+  time += 2000; rig.callbacks.onAudio('me', samples());
+  assert.deepEqual(rig.gaps, [['me', '[Recorder microphone was unavailable for about 5 seconds.]']]);
+  rig.callbacks.onStatus({ state: 'error', channel: 'them' }); time += 9000;
+  rig.bridge.setWanted('paused');
+  assert.deepEqual(rig.gaps[1], ['them', '[Recorder computer audio was unavailable for about 9 seconds.]']);
+});
+
+test('room meter measures incoming microphone PCM and clears on capture loss', async (t) => {
+  let time = 1000;
+  const rig = fixture(t, { now: () => time, roomRemote: true }); await rig.bridge.open();
+  rig.callbacks.onState('connected'); rig.bridge.setWanted('recording');
+  rig.callbacks.onAudio('them', Int16Array.of(0, -16384)); time += 100;
+  rig.callbacks.onAudio('them', Int16Array.of(-32768)); time += 100;
+  rig.callbacks.onAudio('them', Int16Array.of(0));
+  assert.deepEqual(rig.levels, [0.5, 1]);
+  rig.callbacks.onStatus({ state: 'error' }); assert.equal(rig.levels.at(-1), 0);
+});
+
 test('the bridge delivers exact recorder samples for them and ignores its me frames', async (t) => {
   const rig = fixture(t); await rig.bridge.open();
   rig.bridge.setWanted('recording');
@@ -67,7 +112,7 @@ test('the bridge delivers exact recorder samples for them and ignores its me fra
   await fence(rig, peer);
   assert.equal(rig.audio.length, 1);
   assert.equal(rig.audio[0][0], 'them'); assert.deepEqual(rig.audio[0][1], pcm);
-  assert.deepEqual(rig.states, ['waiting', 'connected']);
+  assert.deepEqual(rig.states, ['waiting', 'waiting', 'connected']);
 });
 
 for (const micRemote of [false, true]) test('bridge microphone authorisation and reconnect: ' + micRemote, async (t) => {
@@ -270,7 +315,7 @@ function wiring({ remote = true, mic = true, system = true, micFrom = DEFAULTS.r
     async stop() { events.push(['meeting.stop']); meeting.active = false; if (fail === 'stop') throw new Error('Save refused.'); return { meta: { id: 'test' }, turns: 0, cost: {} }; },
     pushAudio: (...args) => events.push(['audio', ...args])
   });
-  const win = { once() {}, showInactive() {}, hide() {}, isDestroyed: () => false, isMinimized: () => false, webContents: { isLoading: () => false } };
+  const win = { once() {}, showInactive() {}, hide() {}, isVisible: () => false, isDestroyed: () => false, isMinimized: () => false, webContents: { isLoading: () => false } };
   const rig = { events, broadcasts, meeting, s, handlers };
   const deps = { connectionTest: { async cancel() {} }, channelPlan, meeting, settings: { get: () => s, getSecret() {} }, remoteConfig: {}, createListener,
     createBridge(options) {
@@ -281,6 +326,7 @@ function wiring({ remote = true, mic = true, system = true, micFrom = DEFAULTS.r
     },
     speedRun: { abort: () => events.push(['speed.abort']) },
     createStream() { events.push(['key.check']); if (fail === 'key') throw new Error('Key refused.'); return { removeAllListeners() {} }; },
+    showOverlayWindow(win) { win.showInactive(); },
     createOverlay() { if (fail === 'overlay') throw new Error('Overlay refused.'); return win; },
     async startCapture(channels) { events.push(['capture.start', [...channels]]); if (fail === 'capture') throw new Error('Capture refused.'); },
     stopCapture: () => events.push(['capture.stop']), registerShortcuts() {}, refreshTray() {}, liveEnded() {}, writeNotes() {},
@@ -288,7 +334,8 @@ function wiring({ remote = true, mic = true, system = true, micFrom = DEFAULTS.r
     overlayWin: win, appWin: win, createAppWindow() {}, captureWin: win,
     app: { quit: () => events.push(['app.quit']) }, ipcMain: { on: (name, fn) => { handlers[name] = fn; } }
   };
-  const make = new Function(...Object.keys(deps), `let bridge = null, captureChannels = [], capturePlan = null, audioMap = { me: 'me', them: 'them' }, captureStatus = { me: 'off', them: 'off' }, quitting = false;
+  const make = new Function(...Object.keys(deps), `let bridge = null, captureChannels = [], capturePlan = null, audioMap = { me: 'me', them: 'them' }, captureStatus = { me: 'off', them: 'off' }, quitting = false, captureMessages = {};
+    ${between('function updateCapture(', 'async function startCapture(')}
     const serial = (fn) => Promise.resolve().then(fn);
     ${flow}\n${quit}\n${audioIpc}
     return { start: _startMeeting, pause: _pauseMeeting, resume: _resumeMeeting, stop: _stopMeeting, quit: quitApp,
@@ -308,7 +355,7 @@ test('main wires channel planning, bridge opening and wanted commands into every
   assert.match(flow.slice(flow.indexOf('async function _stopMeeting')), /bridge\.setWanted\('stopped'\)/);
   assert.match(audioIpc, /if \(bridge && channel === 'them'\) return/);
   assert.match(quit, /await bridge\.close\(/);
-  assert.match(source, /createRemoteConfig\(\{ settings, clipboard \}\)/);
+  assert.match(source, /createRemoteConfig\(\{ settings, clipboard\b/);
 });
 
 test('main binds before starting the meeting and resumes the same local microphone plan', async () => {
@@ -435,7 +482,7 @@ test('main accepts only known recorder capture states and protects them from loc
   assert.deepEqual(rig.broadcasts.at(-1), { type: 'hint', message: 'Recorder hint.' });
   for (const state of ['off', 'starting', 'on', 'lost', 'error']) {
     rig.options.onCaptureStatus(state);
-    assert.deepEqual(rig.broadcasts.at(-1), { type: 'capture', status: { me: 'off', them: state }, message: '' });
+    assert.deepEqual(rig.broadcasts.at(-1), { type: 'capture', status: { me: 'off', them: state }, message: '', messages: ['lost', 'error'].includes(state) ? { them: '' } : {} });
   }
   const before = rig.broadcasts.length;
   for (const state of ['connected', 'recording', 'paused', '', null, {}, 'toString']) rig.options.onCaptureStatus(state);
@@ -445,6 +492,16 @@ test('main accepts only known recorder capture states and protects them from loc
   rig.audio('them', new Uint8Array([1, 0])); rig.audio('me', new Uint8Array([2, 0]));
   const audio = rig.events.filter((e) => e[0] === 'audio');
   assert.equal(audio.length, 1); assert.equal(audio[0][1], 'me'); assert.deepEqual(audio[0][2], Int16Array.of(2));
+  await rig.api.stop();
+});
+
+test('main displays waiting and updates each remote input independently with the precise failure', async () => {
+  const rig = wiring({ micFrom: 'recorder' }); await rig.api.start();
+  rig.options.onState('waiting'); assert.deepEqual(rig.api.state().captureStatus, { me: 'waiting', them: 'waiting' });
+  rig.options.onCaptureStatus('on', '', 'them');
+  rig.options.onCaptureStatus('error', 'Microphone access denied.', 'me');
+  assert.deepEqual(rig.api.state().captureStatus, { me: 'error', them: 'on' });
+  assert.deepEqual(rig.broadcasts.at(-1).messages, { me: 'Microphone access denied.' });
   await rig.api.stop();
 });
 

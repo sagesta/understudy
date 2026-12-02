@@ -69,6 +69,7 @@ class DeepgramStream extends EventEmitter {
     this.lastAudioAt = 0;
     this.sentAny = false;
     this.audioSeconds = 0;
+    this.connectionOffset = 0;
     this.retry = 0;
     this.keepAlive = null;
     this.reconnectTimer = null;
@@ -107,6 +108,7 @@ class DeepgramStream extends EventEmitter {
     this.ws = ws;
     ws.on('open', () => {
       this.epoch++;
+      this.connectionOffset = this.audioSeconds;
       this.emit('state', 'listening');
       for (const buf of this.queue) {
         ws.send(buf);
@@ -157,6 +159,9 @@ class DeepgramStream extends EventEmitter {
         else if (this.segments.length) this.emit('partial', (this.lastPartial = this.segments.join(' ')));
       } else if (t) {
         this.emit('partial', (this.lastPartial = [...this.segments, t].join(' ')));
+      }
+      if (Number.isFinite(msg.start) && Number.isFinite(msg.duration)) {
+        this.emit('progress', this.connectionOffset + msg.start + msg.duration, Boolean(t), Boolean(msg.is_final));
       }
     } else if (msg.type === 'UtteranceEnd') {
       this._flush();

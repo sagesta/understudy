@@ -30,6 +30,44 @@ const jpg = () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.a
 const webp = () => Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x20, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(32, 1)]);
 const url = (mime, buf) => `data:${mime};base64,${buf.toString('base64')}`;
 
+test('title-only notes redact headings and filenames in provider-facing knowledge', async () => {
+  const dir = tmp(), value = 'TestValue0123456789';
+  fs.writeFileSync(path.join(dir, 'password=' + value + '.md'), '# password=' + value);
+  const lib = new Library();
+  await lib.reindex([{ dir, label: 'work', kind: 'work' }]);
+  const [note] = lib.pinned([dir]).items;
+  assert.ok(note.text.includes('[removed: secret]'));
+  assert.ok(!note.text.includes(value) && !note.rel.includes(value));
+  assert.ok(!(await lib.sampleForProfile()).text.includes(value));
+});
+
+test('switching off past meetings excludes the whole subtree from overlapping sources', async () => {
+  const dir = tmp(), meetingsDir = path.join(dir, 'Meetings'), nested = path.join(meetingsDir, 'day');
+  fs.mkdirSync(nested, { recursive: true });
+  fs.writeFileSync(path.join(nested, 'meeting.md'), '# Review\nDecision made.\n## Transcript\nPrivate words.');
+  fs.writeFileSync(path.join(dir, 'work.md'), 'Normal work note.');
+  const lib = new Library(), config = { folders: [dir, nested], meetingsDir };
+  await lib.reindex(buildSources(config));
+  assert.equal(lib.stats.files, 2);
+  assert.equal(lib.search('Private words').length, 0);
+  await lib.reindex(buildSources({ ...config, includeMeetings: false }));
+  assert.equal(lib.stats.files, 1);
+  assert.equal(lib.search('Decision').length, 0);
+  assert.equal(lib.pinned([dir]).items.length, 1);
+});
+
+test('watcher recognises a directory moving in or out without indexing ignored folders', async () => {
+  const dir = tmp(), before = path.join(dir, 'runbooks'), after = path.join(dir, 'new.runbooks');
+  fs.mkdirSync(before);
+  fs.writeFileSync(path.join(before, 'entry.md'), 'A runbook.');
+  const lib = new Library();
+  await lib.reindex([{ dir, kind: 'work' }]);
+  fs.renameSync(before, after);
+  assert.equal(lib._worthALook('runbooks', 'rename', dir), true);
+  assert.equal(lib._worthALook('new.runbooks', 'rename', dir), true);
+  assert.equal(lib._worthALook('node_modules', 'rename', dir), false);
+});
+
 // ---------------------------------------------------------------- data URLs
 
 test('an image data URL is parsed: png, jpeg and webp pass, and the bytes come back as they were', () => {

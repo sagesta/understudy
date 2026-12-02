@@ -47,6 +47,21 @@ test('target rule 2: directed at the user ("over to Ade", "let\'s ask Ade")', ()
   assert.deepEqual(pick(run('Over to Ade.')), ['you', '', 'directed']);
 });
 
+test('a direct name call invites a response in automatic modes', () => {
+  for (const speech of ['Samuel', 'Samuel?', 'Hey, Sam!', 'Excuse me Samuel.']) {
+    for (const mode of ['mine', 'questions', 'proactive', 'manual']) {
+      const a = analyzeTurn(speech, { names: ['Samuel Adebodun', 'Sam'], mode });
+      assert.deepEqual([a.mentioned, a.target, a.fire], [true, 'you', mode !== 'manual'], speech);
+    }
+  }
+  for (const speech of ['Samir.', 'Thanks Sam!', 'Samuel owns the rollout.', 'Sam and Tom.']) {
+    assert.equal(analyzeTurn(speech, { names: ['Samuel', 'Sam'], others: ['Tom'], mode: 'mine' }).fire, false, speech);
+  }
+  for (const speech of ['Samuel, explain the rollback.', 'Samuel, please share your findings.', 'Samuel can you give us an update.']) {
+    assert.equal(analyzeTurn(speech, { names: ['Samuel'], mode: 'mine' }).fire, true, speech);
+  }
+});
+
 test('target rule 3: put to another person by name', () => {
   assert.deepEqual(pick(run("Priya, what's the ETA on the migration?")), ['other', 'Priya Nair', '']);
   assert.deepEqual(pick(run("What's the ETA on the migration, Priya?")), ['other', 'Priya Nair', '']);
@@ -208,6 +223,34 @@ const feed = (session, lines) => {
   }
 };
 const K2 = '1.1:Speaker 2';
+
+test('Mine mode answers an imperative after a separately finalised name and permits room speaker naming', async () => {
+  const { session, close } = await sessionFor(tmp(), { mode: 'mine', room: true });
+  try {
+    session._onFinal('them', 'Ade.', 'Speaker 1', '1.1');
+    session._onFinal('them', 'Explain the rollback.', 'Speaker 1', '1.1');
+    const analysis = session._analyse(session.transcript.turns.at(-1));
+    assert.equal(analysis.fire, true);
+    assert.equal(analysis.ask, 'Explain the rollback.');
+    assert.equal(analyzeTurn('Ade. We discussed the rollback.', { names: ['Ade'], mode: 'mine' }).fire, false);
+    session.renameSpeaker('1.1:Speaker 1', 'Ade');
+    assert.equal(session.transcript.turns[0].speaker, 'Ade');
+  } finally { await close(); }
+});
+
+test('session: a name call produces a reply and a later question from the same speaker keeps its addressee', async () => {
+  const { session, events, close } = await sessionFor(tmp(), { mode: 'mine', room: true });
+  try {
+    feed(session, [['Speaker 1', 'Hey Ade.']]);
+    assert.ok(await until(() => events.card.length === 1));
+    assert.equal(events.card[0].reason, 'you were mentioned');
+    session.transcript.turns.at(-1).end = Date.now() - 4000;
+    session._onFinal('them', 'What are the rollout risks?', 'Speaker 1', '1.1');
+    assert.equal(session._analyse(session.transcript.turns.at(-1)).target, 'you');
+    assert.ok(await until(() => events.card.length === 2));
+    assert.deepEqual([events.card[1].target, events.card[1].quote], ['you', 'What are the rollout risks?']);
+  } finally { await close(); }
+});
 // Two voices, one of them named Priya.
 const introduce = (session) => {
   feed(session, [['Speaker 2', 'Welcome everyone, shall we get going.'], ['Speaker 1', 'Hi all, glad to be here today.']]);

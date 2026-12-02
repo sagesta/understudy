@@ -148,7 +148,7 @@ test('synchronous and asynchronous capture failures close the gate and expose on
     let broken = true;
     const rig = fixture(t, { start: () => broken ? start() : true }); rig.connected(); rig.command('start'); await tick();
     assert.equal(rig.capture.running, false); assert.equal(rig.recorder.state().recording, false);
-    assert.deepEqual(rig.link.statuses.at(-1), { state: 'off' });
+    assert.deepEqual(rig.link.statuses.at(-1), { state: 'error', hint: 'Computer audio could not be captured. [removed]' });
     assert.equal(JSON.stringify([rig.trays, rig.logs, rig.link.statuses]).includes(TOKEN), false);
     broken = false; rig.command('start'); rig.capture.emit('them', pcmBytes(1600));
     assert.equal(rig.trays.at(-1).text, 'Sending audio');
@@ -182,13 +182,12 @@ test('two independent byte accumulators preserve odd chunks on both channels', (
   assert.equal(JSON.stringify([rig.trays, rig.logs, rig.link.statuses]).includes(TOKEN), false);
 });
 
-for (const end of ['pause', 'stop', 'disconnected', 'mic change', 'me error', 'them error'])
+for (const end of ['pause', 'stop', 'disconnected', 'mic change'])
   test('both devices and partial blocks are released on ' + end, (t) => {
     const rig = fixture(t); rig.connected(); rig.command('start', { mic: true });
     for (const channel of ['me', 'them']) rig.capture.emit(channel, pcmBytes(1600).subarray(0, 3199));
     if (end === 'disconnected') rig.link.options.onState('disconnected');
     else if (end === 'mic change') rig.command('start', { mic: false });
-    else if (end.endsWith('error')) rig.recorder.status({ channels: { [end.split(' ')[0]]: 'error' }, message: TOKEN });
     else rig.command(end);
     assert.equal(rig.capture.stops, 1);
     assert.equal(rig.capture.running, end === 'mic change');
@@ -209,6 +208,27 @@ for (const end of ['pause', 'stop', 'disconnected', 'mic change', 'me error', 't
     }
     assert.equal(JSON.stringify([rig.trays, rig.logs, rig.link.statuses]).includes(TOKEN), false);
   });
+
+for (const failed of ['me', 'them']) test('capture loss affects only ' + failed + ' and recovery retains channel boundaries', (t) => {
+  const rig = fixture(t); rig.connected(); rig.command('start', { mic: true });
+  const healthy = failed === 'them' ? 'me' : 'them';
+  for (const ch of [failed, healthy]) rig.capture.emit(ch, pcmBytes(1600));
+  rig.capture.emit(failed, pcmBytes(1600).subarray(0, 3199));
+  rig.recorder.status({ channels: { [failed]: 'lost' }, message: 'Device disconnected' });
+  assert.equal(rig.trays.at(-1).state, healthy === 'me' ? 'sendingRoom' : 'sending');
+  assert.match(rig.trays.at(-1).text, /Device disconnected/);
+  rig.recorder.status({ channels: { [failed]: 'error' }, message: TOKEN });
+  assert.deepEqual(rig.link.statuses.at(-1), { state: 'error', channel: failed, hint: '[removed]' });
+  rig.capture.emit(failed, pcmBytes(1600));
+  rig.capture.emit(healthy, pcmBytes(1600));
+  assert.deepEqual(rig.link.blocks.map(([ch]) => ch), [failed, healthy, healthy]);
+  rig.recorder.status({ channels: { [failed]: 'on' } });
+  const expected = pcmBytes(3200, 37);
+  rig.capture.emit(failed, expected);
+  assertBlocks(rig.link.blocks.slice(3), expected, failed);
+  assert.equal(rig.trays.at(-1).text, 'Sending audio and microphone');
+  assert.equal(rig.capture.stops, 0);
+});
 
 test('a rejected mic start cannot stop a newer start with the mic disabled', async (t) => {
   const pending = [];
@@ -329,7 +349,7 @@ test('only allowed computer states and hints are forwarded, and output never inc
   assert.ok(rig.link.statuses.at(-1).hint.length <= 200);
   rig.capture.emit('them', pcmBytes(1600));
   rig.recorder.status({ channels: { them: 'lost' }, message: `Device ${TOKEN} stopped.` });
-  assert.equal(rig.recorder.state().state, 'waiting');
+  assert.equal(rig.recorder.state().state, 'captureError');
   rig.command('pause'); rig.recorder.status({ channels: { them: 'on' }, hint: TOKEN });
   assert.deepEqual(rig.link.statuses.at(-1), { state: 'off' });
   assert.equal(JSON.stringify([rig.link.statuses, rig.trays, rig.logs]).includes(TOKEN), false);
@@ -364,7 +384,7 @@ test('recorder source dependency closure cannot reach the connector, keys or own
   visit(path.join(ROOT, 'src/main/recorder-mode.js'));
   // Also cover the scripts loaded by the hidden page, which are not CommonJS dependencies.
   for (const name of ['src/preload.js', 'src/renderer/capture.js', 'src/renderer/pcm-worklet.js']) visit(path.join(ROOT, name));
-  assert.deepEqual([...externals].sort(), ['electron', 'node:crypto', 'node:fs', 'node:net', 'node:path', 'node:url', 'ws'].sort());
+  assert.deepEqual([...externals].sort(), ['electron', 'node:child_process', 'node:crypto', 'node:fs', 'node:http', 'node:net', 'node:path', 'node:url', 'node:util', 'ws'].sort());
   assert.ok(files.has(path.join(ROOT, 'src/main/remote-link.js')));
 });
 
@@ -389,7 +409,8 @@ test('package file rules include recorder, capture, preload and the existing ws 
   assert.ok(fs.existsSync(require.resolve('ws')));
 });
 
-function electronFixture(t, { packaged = false, locked = true, noTray = false, value = null, autoStart = false, argv = [] } = {}) {
+function electronFixture(t, { packaged = false, locked = true, noTray = false, value = null, autoStart = false, argv = [],
+  discover = () => new Promise(() => {}) } = {}) {
   const dir = temp(t), envDir = path.join(dir, 'override'), events = [], paths = {}, windows = [], icons = [], senders = [], ipcMain = new EventEmitter();
   const handlers = new Map(), replies = [], messages = [], loginCalls = [], loginReads = [];
   ipcMain.handle = (channel, fn) => { assert.equal(handlers.has(channel), false); handlers.set(channel, fn); };
@@ -425,19 +446,23 @@ function electronFixture(t, { packaged = false, locked = true, noTray = false, v
       windows.push(this);
     }
     loadFile(file) {
+      this.protectionAtLoad = this.protected;
       this.file = file; this.webContents.mainFrame.url = pathToFileURL(file).href;
       return new Promise((resolve, reject) => { this.loaded = resolve; this.failed = reject; });
     }
     isDestroyed() { return this.dead; }
     setMenu(menu) { this.menu = menu; }
-    show() { this.visible = true; }
+    setContentProtection(enabled) { this.protected = enabled; }
+    show() { this.protectionAtShow = this.protected; this.visible = true; }
     hide() { this.visible = false; }
+    isMinimized() { return this.minimised === true; }
+    restore() { this.protectionAtRestore = this.protected; this.minimised = false; this.visible = true; }
     focus() { this.focused = true; }
     close() { let prevented = false; this.emit('close', { preventDefault() { prevented = true; } }); if (!prevented) this.destroy(); }
     destroy() { this.dead = true; this.emit('closed'); }
   }
-  class Tray {
-    constructor(image) { if (noTray) throw new Error('No tray'); this.image = image; icons.push(this); }
+  class Tray extends EventEmitter {
+    constructor(image) { super(); if (noTray) throw new Error('No tray'); this.image = image; icons.push(this); }
     setImage(image) { this.image = image; }
     setToolTip(text) { this.tooltip = text; }
     setContextMenu(menu) { this.menu = menu; }
@@ -450,6 +475,7 @@ function electronFixture(t, { packaged = false, locked = true, noTray = false, v
   const load = (name) => {
     events.push(['require', name]);
     if (name === 'electron') return electron;
+    if (name === './recorder-pairing') return { discoverAndPair: discover };
     if (name === './remote-link') return { createSender(options) {
       const sender = { options, statuses: [], blocks: [], start() { options.onState('connecting'); }, stop() { options.onState('disconnected'); },
         sendStatus(value) { this.statuses.push(value); return true; }, push(...args) { this.blocks.push(args); return true; } };
@@ -458,7 +484,7 @@ function electronFixture(t, { packaged = false, locked = true, noTray = false, v
     assert.ok(['node:fs', 'node:path', 'node:net', 'node:url'].includes(name)); return require(name);
   };
   // This runs only our JavaScript with an Electron stand-in. No Electron process is launched.
-  const wrapper = vm.runInNewContext(`(function(require, module, __dirname, process, Buffer) { ${read('src/main/recorder-mode.js')}\n})`);
+  const wrapper = vm.runInNewContext(`(function(require, module, __dirname, process, Buffer) { ${read('src/main/recorder-mode.js')}\n})`, { AbortController, setTimeout, clearTimeout });
   wrapper(load, module, path.join(ROOT, 'src/main'), { argv, env: { UNDERSTUDY_DATA_DIR: envDir } }, Buffer);
   t.after(() => app.quit());
   return { ...module.exports, app, dir, envDir, paths, events, windows, icons, senders, ipcMain, clipboard, permissions,
@@ -516,8 +542,8 @@ test('Electron capture forwards mic permission and the setup and tray show the m
   const win = rig.captureWindows[0]; win.loaded(); await tick();
   assert.equal(win.script, 'window.startCapture({ mic: true, system: true })');
   rig.ipcMain.emit('audio', { sender: win.webContents }, 'me', pcmBytes(1600));
-  assert.equal(link.blocks[0][0], 'me'); assert.ok(rig.icons[0].tooltip.startsWith('Sending audio and microphone'));
-  assert.equal(rig.invoke('recorder:state').label, 'Sending audio and microphone');
+  assert.equal(link.blocks[0][0], 'me'); assert.ok(rig.icons[0].tooltip.startsWith('Sending audio from the microphone'));
+  assert.equal(rig.invoke('recorder:state').label, 'Sending audio from the microphone');
   link.options.onCommand('start', { mic: false }); assert.equal(win.dead, true);
   rig.ipcMain.emit('audio', { sender: win.webContents }, 'me', pcmBytes(1600)); assert.equal(link.blocks.length, 1);
   const next = rig.captureWindows[1]; next.loaded(); await tick();
@@ -538,8 +564,16 @@ test('clipboard is cleared only after a valid save and only while it still holds
 
 test('capture permissions are restricted to the hidden page, including delayed loopback requests', async (t) => {
   const rig = electronFixture(t); await rig.run();
+  const setup = rig.setupWindows[0].webContents, permission = rig.permissions;
+  let decision;
+  for (const [permissionName, mediaTypes, expected] of [['media', ['audio'], true], ['media', ['audio', 'video'], false], ['display-capture', ['audio'], false]]) {
+    permission.request(setup, permissionName, value => { decision = value; }, { mediaTypes }); assert.equal(decision, expected);
+  }
+  assert.equal(permission.check(setup, 'media', '', { mediaType: 'audio' }), true);
+  assert.equal(permission.check(setup, 'media', '', { mediaType: 'video' }), false);
   rig.clipboard.text = JSON.stringify(VALUE); rig.icons[0].menu.find((item) => item.label === 'Paste settings from clipboard').click();
   const link = rig.senders[0]; link.options.onState('connected'); link.options.onCommand('start');
+  assert.equal(permission.check(setup, 'media', '', { mediaType: 'audio' }), false);
   const win = rig.captureWindows[0], wc = win.webContents, p = rig.permissions;
   let allowed;
   p.request(wc, 'media', (value) => { allowed = value; }, {}); assert.equal(allowed, true);
@@ -562,26 +596,32 @@ test('failure to acquire the recorder lock or create its tray never opens captur
   }
 });
 
-test('setup opens on first run, hides on close and stays closed at startup with saved settings', async (t) => {
+test('the taskbar window opens on every launch and closing it quits the recorder and releases audio', async (t) => {
   for (const value of [null, VALUE]) {
     const rig = electronFixture(t, { value, autoStart: !!value }); await rig.run();
-    assert.equal(rig.setupWindows.length, value ? 0 : 1); assert.equal(rig.captureWindows.length, 0);
+    assert.equal(rig.setupWindows.length, 1); assert.equal(rig.captureWindows.length, 0);
     assert.equal(rig.loginCalls.length, 0, 'Startup reads the setting without changing it');
     rig.icons[0].menu.find((item) => item.label === 'Open').click();
     const win = rig.setupWindows[0]; win.loaded(); await tick();
     assert.equal(win.visible, true); assert.equal(win.options.title, 'Understudy Recorder');
-    assert.equal(win.options.width, 420); assert.equal(win.options.height, 380); assert.equal(win.options.resizable, false);
+    assert.equal(win.options.show, false); assert.equal(win.protectionAtLoad, true); assert.equal(win.protectionAtShow, true);
+    assert.equal(win.options.width, 420); assert.equal(win.options.height, 380); assert.equal(win.options.skipTaskbar, false);
     assert.equal(win.options.webPreferences.preload, path.join(ROOT, 'src/recorder-preload.js'));
     assert.equal(win.options.webPreferences.contextIsolation, true); assert.equal(win.options.webPreferences.nodeIntegration, false);
     assert.equal(win.options.webPreferences.sandbox, true); assert.equal(win.menu, null);
     assert.equal(rig.invoke('recorder:state').autoStart, !!value);
-    win.close(); assert.equal(win.visible, false); assert.equal(win.dead, false); assert.equal(rig.icons[0].dead, undefined);
-    assert.equal(rig.events.some(([event]) => event === 'quit'), false);
     rig.app.emit('window-all-closed'); assert.equal(rig.events.some(([event]) => event === 'quit'), false);
+    win.minimised = true; win.visible = false; rig.icons[0].emit('click');
+    assert.equal(win.minimised, false); assert.equal(win.visible, true); assert.equal(win.focused, true);
+    assert.equal(win.protectionAtRestore, true); assert.equal(win.protectionAtShow, true);
     rig.icons[0].menu.find((item) => item.label === 'Open').click(); assert.equal(win.visible, true); assert.equal(rig.setupWindows.length, 1);
     assert.deepEqual(Object.keys(win.openHandler()), ['action']); assert.equal(win.openHandler().action, 'deny');
     let prevented = false; win.webContents.emit('will-navigate', { preventDefault() { prevented = true; } }); assert.equal(prevented, true);
-    rig.app.quit(); assert.equal(win.dead, true); assert.equal(rig.icons[0].dead, true);
+    if (!value) rig.invoke('recorder:connect', [JSON.stringify(VALUE)]);
+    rig.senders[0].options.onState('connected'); rig.senders[0].options.onCommand('start');
+    if (value) win.close(); else rig.invoke('recorder:quit');
+    assert.equal(win.dead, true); assert.equal(rig.icons[0].dead, true); assert.equal(rig.captureWindows[0].dead, true);
+    assert.ok(rig.events.some(([event]) => event === 'quit'));
   }
 });
 
@@ -609,15 +649,56 @@ test('setup paste saves, connects and conditionally clears the clipboard without
   assert.equal(JSON.stringify([rig.replies, rig.messages]).includes(TOKEN), false);
 });
 
+test('automatic pairing stays in main, stops on manual pairing and ignores late results', async (t) => {
+  let pending, attempt;
+  const discover = options => { attempt = options; return new Promise(resolve => { pending = resolve; }); };
+  const rig = electronFixture(t, { discover }); await rig.run();
+  assert.equal(rig.invoke('recorder:state').discovering, true);
+  attempt.onStatus('Waiting for approval on MAIN.');
+  assert.equal(rig.invoke('recorder:state').message, 'Waiting for approval on MAIN.');
+  pending(VALUE); await tick();
+  assert.equal(rig.senders.length, 1); assert.equal(rig.invoke('recorder:state').discovering, false);
+  assert.deepEqual(createConfig({ dir: rig.paths.userData, safeStorage }).load(), VALUE);
+  rig.invoke('recorder:discover');
+  const other = { url: 'ws://127.0.0.1:43129', token: TOKEN + '_other' };
+  rig.invoke('recorder:connect', [JSON.stringify(other)]);
+  assert.equal(attempt.signal.aborted, true);
+  pending(VALUE); await tick(); assert.equal(rig.senders.length, 2);
+  assert.deepEqual(createConfig({ dir: rig.paths.userData, safeStorage }).load(), other);
+  assert.equal(JSON.stringify([rig.messages, rig.replies]).includes(TOKEN), false);
+});
+
+test('the recorder button uses the paired sender, streams the main answer, and clears it on disconnect', async (t) => {
+  const rig = electronFixture(t, { value: VALUE }); await rig.run();
+  const link = rig.senders[0]; let requests = 0;
+  link.requestAnswer = () => { requests++; return true; };
+  link.options.onState('connected');
+  rig.invoke('recorder:answer'); assert.equal(requests, 0);
+  link.options.onAnswer({ state: 'idle', text: '', canRequest: true });
+  rig.invoke('recorder:answer'); assert.equal(requests, 1);
+  const menu = rig.icons[0].menu;
+  for (const [phase, text] of [['loading', ''], ['streaming', 'Start with'], ['ready', 'Start with a pilot.']]) {
+    link.options.onAnswer({ state: phase, text, canRequest: phase === 'ready', question: 'How would you roll it out?' });
+    const answer = rig.messages.at(-1)[1].answer;
+    assert.equal(answer.phase, phase); assert.equal(answer.text, text);
+    assert.equal(answer.question, 'How would you roll it out?'); assert.equal(rig.icons[0].menu, menu);
+  }
+  link.options.onState('disconnected', 'ECONNREFUSED. Check the main PC.');
+  const current = rig.invoke('recorder:state');
+  assert.match(current.message, /ECONNREFUSED/);
+  assert.equal(current.answer.text, ''); assert.equal(current.answer.canRequest, false);
+});
+
 test('all setup IPC handlers validate type, count and sending frame before any side effect', async (t) => {
   const rig = electronFixture(t); await rig.run();
   const win = rig.setupWindows[0], wc = win.webContents;
-  assert.deepEqual([...rig.handlers.keys()].sort(), ['recorder:paste', 'recorder:connect', 'recorder:state', 'recorder:autoStart'].sort());
-  for (const channel of ['recorder:paste', 'recorder:state']) for (const value of [null, {}, true, TOKEN]) assert.throws(() => rig.invoke(channel, [value]), /not valid/);
+  const noArgs = ['recorder:paste', 'recorder:state', 'recorder:discover', 'recorder:answer', 'recorder:quit'];
+  assert.deepEqual([...rig.handlers.keys()].sort(), [...noArgs, 'recorder:connect', 'recorder:autoStart'].sort());
+  for (const channel of noArgs) for (const value of [null, {}, true, TOKEN]) assert.throws(() => rig.invoke(channel, [value]), /not valid/);
   for (const args of [[], [null], [undefined], [1], [false], [{}], [[]], ['x'.repeat(2001)], [JSON.stringify(VALUE), true]]) assert.throws(() => rig.invoke('recorder:connect', args), /not valid/);
   for (const args of [[], [null], [undefined], [0], [1], [{}], [[]], ['true'], [true, false]]) assert.throws(() => rig.invoke('recorder:autoStart', args), /not valid/);
   for (const event of [{ sender: {}, senderFrame: wc.mainFrame }, { sender: wc, senderFrame: { url: wc.getURL() } }, { sender: wc }]) {
-    for (const [channel, args] of [['recorder:paste', []], ['recorder:state', []], ['recorder:connect', [JSON.stringify(VALUE)]], ['recorder:autoStart', [true]]]) assert.throws(() => rig.invoke(channel, args, event), /not valid/);
+    for (const [channel, args] of [...noArgs.map(channel => [channel, []]), ['recorder:connect', [JSON.stringify(VALUE)]], ['recorder:autoStart', [true]]]) assert.throws(() => rig.invoke(channel, args, event), /not valid/);
   }
   const url = wc.mainFrame.url; wc.mainFrame.url = 'file:///other.html';
   assert.throws(() => rig.invoke('recorder:state'), /not valid/); wc.mainFrame.url = url;
@@ -638,8 +719,8 @@ test('setup state messages stay token-free through every capture state, validati
   link.options.onCommand('pause'); rig.invoke('recorder:state');
   link.options.onState('disconnected'); rig.invoke('recorder:state');
   for (const [, value] of invalid) rig.invoke('recorder:connect', [typeof value === 'string' ? value : JSON.stringify(value)]);
-  assert.deepEqual(new Set(rig.messages.map(([, value]) => value.state)), new Set(['disconnected', 'waiting', 'sending', 'paused']));
-  for (const [, value] of rig.messages) assert.deepEqual(Object.keys(value).sort(), ['autoStart', 'label', 'message', 'state']);
+  assert.deepEqual(new Set(rig.messages.map(([, value]) => value.state)), new Set(['unset', 'disconnected', 'waiting', 'sending', 'paused']));
+  for (const [, value] of rig.messages) assert.deepEqual(Object.keys(value).sort(), ['answer', 'autoStart', 'discovering', 'label', 'message', 'recording', 'state', 'target']);
   assert.equal(JSON.stringify([rig.replies, rig.messages, link.statuses]).includes(TOKEN), false);
   const broken = electronFixture(t); await broken.run();
   // Use a separate adapter object so no global fake or owner's data is touched.
@@ -752,12 +833,11 @@ test('room commands open only the microphone and re-block every sample onto them
   assert.equal(JSON.stringify([rig.trays, rig.logs, rig.link.statuses]).includes(TOKEN), false);
 });
 
-for (const end of ['pause', 'stop', 'disconnected', 'mode change', 'error']) test('room capture releases devices and partial bytes on ' + end, (t) => {
+for (const end of ['pause', 'stop', 'disconnected', 'mode change']) test('room capture releases devices and partial bytes on ' + end, (t) => {
   const rig = fixture(t); rig.connected(); rig.command('start', { room: true });
   rig.capture.emit('me', pcmBytes(1600).subarray(0, 3199));
   if (end === 'disconnected') rig.link.options.onState(end);
   else if (end === 'mode change') rig.command('start', { mic: true });
-  else if (end === 'error') rig.recorder.status({ channels: { me: 'error' }, hint: TOKEN });
   else rig.command(end);
   assert.equal(rig.capture.stops, 1); assert.equal(rig.capture.running, end === 'mode change');
   if (end === 'mode change') {
@@ -784,7 +864,10 @@ test('room status follows only the microphone with hints and a closed state voca
   for (const state of ['unknown', '', null, {}, 'toString']) rig.recorder.status({ channels: { me: state } });
   rig.recorder.status({ channels: { them: 'on' } }); assert.equal(rig.link.statuses.length, count);
   rig.recorder.status({ channels: { me: 'error' }, message: 'Device ' + TOKEN });
-  assert.equal(rig.capture.running, false); assert.deepEqual(rig.link.statuses.at(-1), { state: 'error', hint: 'Device [removed]' });
+  assert.equal(rig.capture.running, true); assert.deepEqual(rig.link.statuses.at(-1), { state: 'error', hint: 'Device [removed]' });
+  rig.capture.emit('me', pcmBytes(1600)); assert.equal(rig.link.blocks.length, 0);
+  rig.recorder.status({ channels: { me: 'on' } }); rig.capture.emit('me', pcmBytes(1600));
+  assert.equal(rig.recorder.state().state, 'sendingRoom');
   assert.equal(JSON.stringify([rig.trays, rig.logs, rig.link.statuses]).includes(TOKEN), false);
 });
 

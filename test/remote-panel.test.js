@@ -16,7 +16,7 @@ test('Other PC owns the remote controls and a four-step setup guide', () => {
   assert.match(speech, /panel\('Audio sources'/);
   assert.match(remote, /await remotePanel\(\), panel\('On the other PC'/);
   assert.equal([...remote.matchAll(/h\('li',/g)].length, 4);
-  for (const text of ["Use this when the meeting runs on another PC.", 'a separate installer', 'can hear or play the meeting', 'sign in to the same account', 'Paste and connect', 'Start the meeting on this PC.', 'Not connected', 'Settings > Other PC']) assert.ok(remote.includes(text));
+  for (const text of ["Use this when the meeting runs on another PC.", 'a separate installer', 'can hear or play the meeting', 'sign in to the same account', 'open Understudy Recorder', 'Allow the named recorder', 'future meetings', 'Settings > Other PC']) assert.ok(remote.includes(text));
   for (const channel of ['remote:detect', 'remote:info', 'remote:copySettings', 'remote:newToken']) assert.ok(panel.includes("call('" + channel + "'"));
   assert.match(panel, /controls\.hidden = !S\(\)\.remote\.enabled/);
   assert.doesNotMatch(panel, /classList\.add|remote-panel|\bscr\b/);
@@ -50,7 +50,7 @@ test('the firewall button copies only the rule with the saved port and explains 
   }, (text) => notices.push(text), (err) => { throw err; });
   for (const port of [47616, 65535]) {
     savedPort = port; await click();
-    assert.equal(copied.at(-1), `New-NetFirewallRule -DisplayName "Understudy recorder" -Direction Inbound -Protocol TCP -LocalPort ${port} -RemoteAddress 100.64.0.0/10 -Action Allow`);
+    assert.equal(copied.at(-1), `New-NetFirewallRule -DisplayName "Understudy recorder" -Direction Inbound -Protocol TCP -LocalPort ${port},${port === 47616 ? 47617 : 47616} -RemoteAddress 100.64.0.0/10 -Action Allow`);
     assert.equal(notices.at(-1), 'Copied. Run it in an administrator PowerShell on this PC.');
   }
   assert.deepEqual(calls, ['remote:info', 'app:copy', 'remote:info', 'app:copy']);

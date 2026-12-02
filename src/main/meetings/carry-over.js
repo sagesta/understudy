@@ -17,7 +17,7 @@
 //  - open tasks stay as the new notes have them, and the transcript is never touched;
 //  - running it again on its own result changes nothing.
 
-const { scanTasks, stepFence, safeNotes, ymd, DATE_RE, hidden, plain, UPDATE_MAX, UNREADABLE } = require('./store');
+const { scanTasks, stepFence, safeNotes, useGeneratedTitle, ymd, DATE_RE, hidden, plain, UPDATE_MAX, UNREADABLE } = require('./store');
 
 // Line breaks of every kind (the same set addUpdate treats as one).
 const BREAKS = new RegExp('[\r\n\v\f\x85' + String.fromCharCode(0x2028, 0x2029) + ']+', 'g');
@@ -194,11 +194,23 @@ function openForRewrite(store, id) {
 
 // The save that ends a rewrite. The saved notes are read again now (a tick or an update may have been added while
 // the model was writing), and carried into the new ones. Concurrent metadata and transcript edits on disk are kept too.
-function rewriteSaved(store, meta, newNotesMd, transcriptMd, { today } = {}) {
-  const current = openForRewrite(store, meta.id);
-  if (meta && typeof meta === 'object' && current.meta && current.meta.title) meta.title = current.meta.title;
-  const mergedMeta = { ...meta, ...current.meta, autoTitle: false };
-  return store.save(mergedMeta, carryOver(current.notes, newNotesMd, { today }), current.transcript || transcriptMd);
+function rewriteSaved(store, meta, newNotesMd, transcriptMd, { today, initial = false, generatedTitle } = {}) {
+  let title;
+  const file = store.updateSavedNotes(meta.id, (current) => {
+    title = current.meta.title === meta.title && useGeneratedTitle(meta, generatedTitle) ? generatedTitle : current.meta.title;
+    let notes = newNotesMd;
+    if (initial) {
+      // Preserve text typed straight into the Markdown file while the first notes were being written.
+      const lines = current.notes.split('\n');
+      for (const { head, end } of updateSections(lines).reverse()) lines.splice(head, end - head);
+      const manual = lines.filter(l => l.trim() !== '_Notes have not been generated for this meeting yet._').join('\n').trim();
+      if (manual) notes += '\n\n' + manual;
+    }
+    return { meta: { ...meta, ...current.meta, title, autoTitle: false },
+      notes: carryOver(current.notes, notes, { today }), transcript: current.transcript || transcriptMd };
+  });
+  meta.title = title;
+  return file;
 }
 
 // The tasks the person has ticked in saved notes, as short single lines (at most DONE_MAX of DONE_CHARS characters), for the

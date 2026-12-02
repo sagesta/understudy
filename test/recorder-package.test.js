@@ -61,7 +61,7 @@ test('recorder file rules include the complete local dependency closure and excl
   for (const match of read('src/renderer/capture.js').matchAll(/addModule\(['"]([^'"]+)['"]\)/g)) assert.ok(matches('src/renderer/' + match[1]));
   for (const name of ['src/main/main.js', 'src/renderer/app.js', 'src/renderer/ui.js', 'src/renderer/base.css', 'src/mcp/server.js', 'personalities/default.md']) assert.equal(matches(name), false, name);
   for (const part of excluded) for (const tail of ['.js', '/index.js', '/nested/private.js']) assert.equal(matches('src/main/' + part + tail), false);
-  const allowed = new Set([config.extraMetadata.main, 'src/main/recorder-mode.js', 'src/main/remote-link.js', ...pages, ...scripts, 'src/renderer/recorder-setup.css', 'assets/icon.png', 'package.json']);
+  const allowed = new Set([config.extraMetadata.main, 'src/main/recorder-mode.js', 'src/main/recorder-pairing.js', 'src/main/remote-link.js', ...pages, ...scripts, 'src/renderer/recorder-setup.css', 'assets/icon.png', 'package.json']);
   assert.deepEqual(new Set(config.files.filter((file) => !file.startsWith('!'))), allowed);
 });
 
@@ -90,15 +90,17 @@ test('setup is local with strict CSP, no inline code, safe DOM and a masked manu
   assert.match(html, /maxlength="2000"/); assert.match(js, /\$\('settings'\)\.value = ''/);
 });
 
-test('setup preload exposes only five fixed operations and refuses invalid inputs', async () => {
+test('recorder preload exposes fixed operations and refuses invalid inputs', async () => {
   const calls = [], listeners = new Map(); let api;
   const electron = { contextBridge: { exposeInMainWorld(name, value) { assert.equal(name, 'recorder'); api = value; } },
     ipcRenderer: { invoke: (...args) => { calls.push(args); return Promise.resolve({}); },
       on: (channel, fn) => listeners.set(channel, fn), removeListener: (channel, fn) => { assert.equal(listeners.get(channel), fn); listeners.delete(channel); } } };
   vm.runInNewContext(read('src/recorder-preload.js'), { require(name) { assert.equal(name, 'electron'); return electron; } });
-  assert.deepEqual(Object.keys(api).sort(), ['connect', 'getState', 'onState', 'pasteFromClipboard', 'setAutoStart'].sort());
+  assert.deepEqual(Object.keys(api).sort(), ['connect', 'getState', 'onState', 'pasteFromClipboard', 'setAutoStart', 'findMainPc', 'requestAnswer', 'quit'].sort());
   await api.pasteFromClipboard(); await api.connect('x'.repeat(2000)); await api.getState(); await api.setAutoStart(true);
   assert.deepEqual(calls.map(([channel]) => channel), ['recorder:paste', 'recorder:connect', 'recorder:state', 'recorder:autoStart']);
+  await api.findMainPc(); await api.requestAnswer(); await api.quit();
+  assert.deepEqual(calls.slice(-3).map(([channel]) => channel), ['recorder:discover', 'recorder:answer', 'recorder:quit']);
   const count = calls.length;
   for (const value of [null, undefined, 1, {}, [], false, 'x'.repeat(2001)]) await assert.rejects(api.connect(value));
   for (const value of [null, undefined, 0, 1, {}, [], 'true']) await assert.rejects(api.setAutoStart(value));

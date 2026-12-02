@@ -15,6 +15,7 @@ const { Settings } = require('../src/main/settings');
 const { createLlm } = require('../src/main/llm');
 const { Library } = require('../src/main/knowledge/library');
 const { MeetingStore } = require('../src/main/meetings/store');
+const { AssemblyAiStream } = require('../src/main/stt/assemblyai');
 const { MeetingSession } = require('../src/main/session');
 const { Transcript, MeetingRecall, clock, RECALL_MAX_TURNS, RECALL_MAX_CHARS } = require('../src/main/transcript');
 
@@ -30,12 +31,12 @@ const useClock = (start = 1_700_000_000_000) => { fake = start; Date.now = () =>
 const restoreClock = () => { Date.now = realNow; };
 const clocked = (fn) => async () => { useClock(); try { await fn(); } finally { restoreClock(); } };
 
-async function sessionFor(dir, { channels = ['them'], mode = 'questions', library = new Library() } = {}) {
+async function sessionFor(dir, { channels = ['them'], mode = 'questions', library = new Library(), provider = 'deepgram' } = {}) {
   const llmMock = await mockLlm(() => 'Here is what to say.');
   const dg = await mockDeepgram([]);
   const settings = new Settings(path.join(dir, 'cfg'), plain);
-  settings.set({ me: { name: 'Ade', aliases: ['A.'] }, llm: { baseUrls: { anthropic: llmMock.url } }, stt: { skipSilence: false, suggestNames: false }, copilot: { autoMode: mode } });
-  settings.setSecret('anthropic', 'ak'); settings.setSecret('deepgram', 'dk');
+  settings.set({ me: { name: 'Ade', aliases: ['A.'] }, llm: { baseUrls: { anthropic: llmMock.url } }, stt: { provider, skipSilence: false, suggestNames: false }, copilot: { autoMode: mode } });
+  settings.setSecret('anthropic', 'ak'); settings.setSecret(provider, 'dk');
   const store = new MeetingStore(path.join(dir, 'M'), path.join(dir, 'live'));
   const session = new MeetingSession({ settings, library, store, llm: createLlm(settings, { allowBaseUrls: true }), getProfile: () => '', getPersonality: () => '', sttBaseUrl: dg.url });
   const events = { card: [], passed: [], cleared: [] };
@@ -57,6 +58,158 @@ const feed = (session, lines, ageMs = 5000) => {
 };
 const fire = (session) => session._fireAuto(session.transcript.turns.at(-1).id);
 const autoCards = (events) => events.card.filter((c) => c.auto);
+
+test('What to say: a second click replaces a streaming answer and searches with the newest interim words', async () => {
+  const { session, close } = await sessionFor(tmp(), { mode: 'manual' });
+  try {
+    const requests = [];
+    const queries = [];
+    session.library = { chunkCount: 1, pinned: () => ({ items: [], files: new Set() }), search: (q) => { queries.push(q); return []; } };
+    session.llm.streamChat = (_role, req) => { requests.push(req); return Promise.resolve({ text: '', usage: { input: 0, cached: 0, output: 0 } }); };
+    session.streams.them.emit('final', { text: 'How would you handle failover?' });
+    const first = session.runAction('say');
+    // The new interim can arrive after the second click, and the earlier card
+    // can still receive provider callbacks even after its request was aborted.
+    const second = session.runAction('say');
+    assert.equal(first.abort.signal.aborted, true);
+    assert.equal(session.snapshot().cards.some((c) => c.id === first.id), false);
+    requests[0].onText('outdated');
+    session.streams.them.emit('partial', 'specifically if both regions lose quorum');
+    await until(() => second.status === 'done');
+    assert.match(requests[1].userText, /How would you handle failover\?/);
+    assert.match(requests[1].userText, /both regions lose quorum/);
+    assert.match(queries[1], /both regions lose quorum/);
+    assert.match(second.quote, /How would you handle failover\? .*both regions lose quorum/);
+    assert.equal(first.text, '');
+  } finally { await close(); }
+});
+
+test('What to say answers the newest question in a turn, follows topic changes, and permits the same question twice', async () => {
+  const { session, close } = await sessionFor(tmp(), { mode: 'manual' });
+  try {
+    const questions = [
+      ['When is the review?', 'The review is on Tuesday.'],
+      ['Who owns the handover?', 'Maya owns the handover.'],
+      ['Which one?', 'Use the smaller of the two venues.'],
+    ];
+    session.llm.streamChat = async (_role, req) => {
+      const focus = /The latest words to respond to were: "([^"]+)"/.exec(req.userText)?.[1];
+      const answer = questions.find(([q]) => q === focus)?.[1];
+      assert.ok(answer, 'The prompt identifies the current question.');
+      if (focus === 'Which one?') assert.match(req.userText, /two venues/);
+      req.onText(answer);
+      return { text: answer, usage: { input: 0, cached: 0, output: 0 } };
+    };
+    const ask = async ([question, answer]) => {
+      const card = session.runAction('say');
+      await until(() => card.status !== 'streaming');
+      assert.deepEqual([card.status, card.quote, card.text], ['done', question, answer]);
+    };
+    const stream = session.streams.them;
+    stream.emit('final', { text: 'Ade, how many seats do we need? When is the review?' });
+    await ask(questions[0]);
+    stream.emit('partial', 'Who owns the handover?');
+    await ask(questions[1]);
+    stream.emit('final', { text: 'Who owns the handover?' });
+    await ask(questions[1]);
+    stream.emit('final', { text: 'We have two venues available. Which one?' });
+    session._onFinal('me', 'Mm-hmm.', null, '1.1');
+    await ask(questions[2]);
+    stream.emit('final', { text: 'What is the best date? The booking closes on Friday.' });
+    assert.equal(session._pendingSayFocus(), 'What is the best date? The booking closes on Friday.');
+    stream.emit('final', { text: 'How big is the hall? Moving on, the evening agenda has changed.' });
+    assert.equal(session._pendingSayFocus(), 'Moving on, the evening agenda has changed.');
+  } finally { await close(); }
+});
+
+test('silence-gated Deepgram waits for audio captured at the click and refuses an unintelligible new question', async () => {
+  const { DeepgramStream } = require('../src/main/stt/deepgram');
+  const { GatedStream } = require('../src/main/stt');
+  const provider = new DeepgramStream({});
+  provider.ws = { readyState: 1, send() {} };
+  const stream = new GatedStream(provider, 16000);
+  const signal = new AbortController().signal;
+  const voice = new Int16Array(3200).fill(8000);
+  const result = (start, duration, transcript) => provider._onMessage(JSON.stringify({
+    type: 'Results', start, duration, is_final: true, speech_final: true, channel: { alternatives: [{ transcript }] },
+  }));
+  stream.send(voice);
+  stream.send(voice);
+  const waiting = stream.whenSpeechReady(signal);
+  assert.ok(waiting);
+  let ready = false;
+  waiting.then(() => { ready = true; });
+  result(0, 0.2, 'What time is lunch?');
+  await Promise.resolve();
+  assert.equal(ready, false);
+  result(0.2, 0.2, 'Who is presenting after lunch?');
+  await waiting;
+  stream.send(new Int16Array(16000));
+  assert.equal(stream.whenSpeechReady(signal), null, 'trailing silence creates no new question');
+  const start = provider.audioSeconds;
+  stream.send(voice);
+  const unclear = stream.whenSpeechReady(signal);
+  result(start, provider.audioSeconds - start, '');
+  await assert.rejects(unclear, /unclear/);
+  const priorEnd = provider.audioSeconds;
+  stream.send(voice);
+  const duration = provider.audioSeconds - priorEnd;
+  provider._onMessage(JSON.stringify({ type: 'Results', start: priorEnd, duration,
+    channel: { alternatives: [{ transcript: 'Which day' }] } }));
+  assert.equal(stream.whenSpeechReady(signal), null);
+  result(priorEnd, duration, '');
+  await assert.rejects(stream.whenSpeechReady(signal), /unclear/);
+});
+
+test('What to say keeps a newer AssemblyAI interim when a previous turn finishes formatting', async () => {
+  const stream = new AssemblyAiStream({}), transcript = new Transcript();
+  stream.on('partial', (text) => transcript.setPartial('them', text));
+  stream.on('final', f => transcript.addFinal('them', f.text, null, Date.now(), '1', f));
+  const turn = (order, text, end, formatted) => stream._onMessage(JSON.stringify({
+    type: 'Turn', turn_order: order, transcript: text, end_of_turn: end, turn_is_formatted: formatted
+  }));
+  turn(1, 'The date changed', true, false);
+  turn(2, 'Which date', false, false);
+  const wait = MeetingSession.prototype._speechForSay.call({ streams: { them: stream }, transcript }, { abort: new AbortController(), startedAt: Date.now() });
+  let ready = false;
+  wait.then(() => { ready = true; });
+  turn(1, 'The date changed.', true, true);
+  await Promise.resolve();
+  assert.equal(ready, false);
+  assert.equal(transcript.partials.them, 'Which date');
+  turn(2, 'Which date works for you?', true, true);
+  await wait;
+  assert.equal(transcript.partials.them, '');
+  assert.match(transcript.turns.at(-1).text, /Which date works for you\?/);
+});
+
+test('What to say: while two speech clips are pending, the second click waits through the second clip', async () => {
+  const { session, llmMock, close } = await sessionFor(tmp(), { mode: 'manual', provider: 'groq' });
+  try {
+    const stream = session.streams.them;
+    const jobs = [];
+    stream._transcribe = () => new Promise((resolve) => jobs.push(resolve));
+    const voice = Int16Array.from({ length: 16000 }, (_, i) => Math.sin(i / 10) * 8000);
+    const silence = new Int16Array(16000);
+    session.pushAudio('them', voice);
+    const first = session.runAction('say');
+    session.pushAudio('them', silence);
+    session.pushAudio('them', voice);
+    const second = session.runAction('say');
+    assert.match(second.statusText, /latest words/);
+    session.pushAudio('them', silence);
+    assert.equal(jobs.length, 2, 'the clicks did not split or resend either clip');
+    jobs[0]({ text: 'How would you handle a rollout' });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(llmMock.calls.length, 0);
+    assert.match(second.statusText, /latest words/);
+    jobs[1]({ text: 'when two regions are offline?' });
+    await until(() => second.status === 'done');
+    assert.equal(first.status, 'cancelled');
+    assert.equal(llmMock.calls.length, 1);
+    assert.match(JSON.stringify(llmMock.calls[0].body.messages), /How would you handle a rollout when two regions are offline\?/);
+  } finally { await close(); }
+});
 
 // ============================================================ B1: the flood guard and questions for the user
 

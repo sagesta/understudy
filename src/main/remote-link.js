@@ -5,6 +5,7 @@ const WebSocket = require('ws');
 
 const SAMPLES = 1600, FRAME_BYTES = 3205, MAX_PREAUTH_SOCKETS = 8, MAX_FORWARD_GAP = 36000;
 const COMMANDS = new Set(['start', 'pause', 'resume', 'stop']);
+const ANSWER_STATES = new Set(['idle', 'loading', 'streaming', 'ready', 'error']);
 const noop = () => {};
 function isTailscaleOrLoopback(raw) {
   if (typeof raw !== 'string' || !raw || raw.length > 45 || raw.includes('%')) return false;
@@ -45,8 +46,16 @@ function normPeerIp(addr) {
 const mac = (token, nonce) => crypto.createHmac('sha256', token).update(nonce).digest();
 const status = (msg) => {
   if (typeof msg.state !== 'string' || (msg.hint !== undefined && typeof msg.hint !== 'string')) return null;
-  return { state: msg.state.slice(0, 200), ...(msg.hint === undefined ? {} : { hint: msg.hint.slice(0, 200) }) };
+  if (msg.channel !== undefined && msg.channel !== 'me' && msg.channel !== 'them') return null;
+  return { state: msg.state.slice(0, 200), ...(msg.hint === undefined ? {} : { hint: msg.hint.slice(0, 200) }),
+    ...(msg.channel === undefined ? {} : { channel: msg.channel }) };
 };
+function answer(value) {
+  if (!value || !ANSWER_STATES.has(value.state) || typeof value.text !== 'string' ||
+    typeof value.canRequest !== 'boolean' || (value.question !== undefined && typeof value.question !== 'string')) return null;
+  return { state: value.state, text: value.text.slice(0, 32000), canRequest: value.canRequest,
+    ...(value.question === undefined ? {} : { question: value.question.slice(0, 2000) }) };
+}
 function positive(name, value) {
   if (!Number.isFinite(value) || value <= 0) throw new TypeError(`${name} must be positive`);
 }
@@ -66,7 +75,7 @@ function send(ws, data) {
 }
 
 function createListener({ token, host = '127.0.0.1', port = 0, onAudio = noop, onGap = noop,
-  onStatus = noop, onState = noop, helloMs = 3000, lockMs = 60000, pingMs = 5000 }) {
+  onStatus = noop, onState = noop, onAnswerRequest = noop, helloMs = 3000, lockMs = 60000, pingMs = 5000 }) {
   checkToken(token);
   for (const [name, value] of Object.entries({ helloMs, lockMs, pingMs })) positive(name, value);
   // Missing counters are lost; dropped counts received audio rejected as malformed or duplicate.
@@ -122,7 +131,8 @@ function createListener({ token, host = '127.0.0.1', port = 0, onAudio = noop, o
     });
     ws.on('pong', () => { ctx.alive = true; });
     const lock = peerLocks.get(peerKey);
-    if (closing || (lock && Date.now() < lock.lockedUntil)) { retire(ws, ctx); return; }
+    if (closing) { retire(ws, ctx, 1001); return; }
+    if (lock && Date.now() < lock.lockedUntil) { retire(ws, ctx, 4008); return; }
     const nonce = crypto.randomBytes(16).toString('hex');
     ctx.hello = setTimeout(() => { failed(ctx); retire(ws, ctx); }, helloMs);
     ctx.hello.unref();
@@ -166,6 +176,10 @@ function createListener({ token, host = '127.0.0.1', port = 0, onAudio = noop, o
         const msg = json(data);
         if (!msg) { retire(ws, ctx); return; }
         if (msg.t === 'status') { const value = status(msg); if (value) onStatus(value); }
+        if (msg.t === 'answerRequest' && Date.now() >= (ctx.nextAnswerRequest || 0)) {
+          ctx.nextAnswerRequest = Date.now() + 1000;
+          onAnswerRequest();
+        }
       }
     });
     send(ws, JSON.stringify({ t: 'challenge', nonce }));
@@ -218,8 +232,26 @@ function createListener({ token, host = '127.0.0.1', port = 0, onAudio = noop, o
     })();
     return closing;
   }
+  function writeAnswer(ws, ctx, value) {
+    if (current !== ws || ctx.dead || ws.readyState !== WebSocket.OPEN || closing) return false;
+    if (ctx.writingAnswer) { ctx.nextAnswer = value; return true; }
+    ctx.writingAnswer = true;
+    try {
+      ws.send(JSON.stringify({ t: 'answer', ...value }), err => {
+        ctx.writingAnswer = false;
+        const next = ctx.nextAnswer; ctx.nextAnswer = null;
+        if (err) ws.terminate();
+        else if (next) writeAnswer(ws, ctx, next);
+      });
+      return true;
+    } catch { ws.terminate(); return false; }
+  }
   return {
     listen, close,
+    sendAnswer(value) {
+      const payload = answer(value);
+      return !!payload && !!current && writeAnswer(current, sockets.get(current), payload);
+    },
     command(name, extra) {
       const flags = {};
       if (name === 'start' || name === 'resume') for (const key of ['mic', 'room']) {
@@ -231,7 +263,7 @@ function createListener({ token, host = '127.0.0.1', port = 0, onAudio = noop, o
   };
 }
 
-function createSender({ url, token, pc = 'PC', onCommand = noop, onState = noop,
+function createSender({ url, token, pc = 'PC', onCommand = noop, onState = noop, onAnswer = noop,
   reconnectMs = 2000, keepBlocks = 50, maxBufferedBytes = 96000 }) {
   checkToken(token);
   positive('reconnectMs', reconnectMs);
@@ -257,18 +289,25 @@ function createSender({ url, token, pc = 'PC', onCommand = noop, onState = noop,
     // State callbacks may stop and restart the sender before this attempt opens a socket.
     if (!running || generation !== attempt) return;
     let ws;
-    try { ws = new WebSocket(url, { maxPayload: 8192, perMessageDeflate: false, handshakeTimeout: 3000 }); }
-    catch { onState('disconnected'); schedule(); return; }
+    try { ws = new WebSocket(url, { maxPayload: 256 * 1024, perMessageDeflate: false, handshakeTimeout: 3000 }); }
+    catch { onState('disconnected', 'Invalid main PC address.'); schedule(); return; }
     socket = ws;
-    let nonce;
-    deadline = setTimeout(() => ws.terminate(), 3000);
+    let nonce, detail;
+    deadline = setTimeout(() => { detail = 'Timed out waiting for the main PC (ETIMEDOUT).'; ws.terminate(); }, 3000);
     deadline.unref();
-    ws.on('error', () => ws.terminate());
-    ws.on('close', () => {
+    ws.on('error', (err) => {
+      if (!detail) detail = typeof err.code === 'string' && /^[A-Z_0-9]{1,40}$/.test(err.code)
+        ? 'Could not connect to the main PC (' + err.code + ').' : 'The connection to the main PC failed.';
+      ws.terminate();
+    });
+    ws.on('close', (code) => {
       if (socket !== ws) return;
       clearTimeout(deadline);
       socket = null; authenticated = false;
-      onState('disconnected'); schedule();
+      if (!detail && code === 1008) detail = 'The main PC rejected authentication. Check the saved pairing or pair again.';
+      if (!detail && code === 4000) detail = 'The main PC connected to another recorder.';
+      if (!detail && code === 4008) detail = 'Too many failed pairing checks. The main PC has temporarily paused attempts from this recorder. Retrying automatically.';
+      onState('disconnected', detail || 'The connection to the main PC closed (' + code + ').'); schedule();
     });
     ws.on('message', (data, binary) => {
       if (socket !== ws || !running || ws.readyState !== WebSocket.OPEN) return;
@@ -287,8 +326,9 @@ function createSender({ url, token, pc = 'PC', onCommand = noop, onState = noop,
             transmit(frame);
           }
           if (running && socket === ws && ws.readyState === WebSocket.OPEN) onState('connected');
-        } else ws.terminate();
+        } else { detail = 'The main PC did not prove its identity. Check the saved pairing.'; ws.terminate(); }
       } else if (COMMANDS.has(msg.t)) onCommand(msg.t, { mic: msg.mic === true, room: msg.room === true });
+      else if (msg.t === 'answer') { const payload = answer(msg); if (payload) onAnswer(payload); }
     });
   }
   return {
@@ -311,6 +351,9 @@ function createSender({ url, token, pc = 'PC', onCommand = noop, onState = noop,
         totals.dropped++; queue[head] = frame; head = (head + 1) % keepBlocks;
       } else { queue[(head + queued) % keepBlocks] = frame; queued++; }
       return false;
+    },
+    requestAnswer() {
+      return authenticated && !!socket && send(socket, JSON.stringify({ t: 'answerRequest' }));
     },
     sendStatus(value) {
       const msg = value && status(value);

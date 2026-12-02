@@ -286,9 +286,43 @@ test('Rewrite notes: the saved notes are read again when the model has answered,
   assert.throws(() => rewriteSaved(store, { ...m.meta }, 'x', m.transcript), /no longer exists/);
 });
 
+test('initial notes preserve a connector update and accept a generated title only for an unchanged placeholder', () => {
+  const dir = tmp(), meetings = path.join(dir, 'M'), live = path.join(dir, 'live');
+  const store = new MeetingStore(meetings, live), connector = new MeetingStore(meetings, live);
+  for (const [i, renamed] of [false, true].entries()) {
+    const meta = newMeta('', new Date(2026, 10, 14, 10, i));
+    store.save(meta, '', 'Original transcript.');
+    const file = store.find(meta.id).file;
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('## Transcript', 'Typed while waiting.\n\n## Transcript'));
+    connector.addUpdate(meta.id, 'Reserve the meeting room.');
+    if (renamed) connector.renameMeeting(meta.id, 'Chosen title');
+    rewriteSaved(store, meta, 'Generated notes.', 'Old snapshot.', { initial: true, generatedTitle: 'Generated title' });
+    const current = store.find(meta.id);
+    assert.equal(current.meta.title, renamed ? 'Chosen title' : 'Generated title');
+    assert.match(current.notes, /Reserve the meeting room\./);
+    assert.match(current.notes, /Typed while waiting\./);
+    assert.equal(current.transcript, 'Original transcript.');
+  }
+});
+
+test('saved room recordings allow the owner name and legacy recordings require explicit identification', () => {
+  const dir = tmp(), store = new MeetingStore(path.join(dir, 'M'), path.join(dir, 'live'));
+  for (const [i, room] of [true, false, undefined].entries()) {
+    const meta = newMeta('Meeting', new Date(2026, 10, 14, 10, i));
+    if (room !== undefined) meta.room = room;
+    store.save(meta, '', '**[10:00:00] Speaker 1:** Hello.');
+    const rename = (confirmRoom) => store.renameSpeaker(meta.id, 'Speaker 1', 'Ade', { reserved: ['Ade'], confirmRoom });
+    if (!room) assert.throws(() => rename(false), /own name/);
+    if (room === false) { assert.throws(() => rename(true), /own name/); continue; }
+    rename(room === undefined);
+    assert.equal(store.find(meta.id).meta.room, true);
+    assert.match(store.find(meta.id).transcript, /Ade:/);
+  }
+});
+
 test('main.js: the rewrite goes through carry-over, and the button says what is kept', () => {
   assert.ok(mainSrc.includes("require('./meetings/carry-over')"));
-  assert.match(mainSrc, /const file = rewrite \? rewriteSaved\(store, meta, notes\.notesMd, transcriptMd\) : store\.save\(meta, notes\.notesMd, transcriptMd\);/, 'only a rewrite carries; the first writing has nothing to carry');
+  assert.ok(mainSrc.includes('const file = rewriteSaved(store, meta, notes.notesMd, transcriptMd,'), 'initial notes and rewrites both preserve saved updates');
   assert.match(mainSrc, /writeNotes\(meta, m\.transcript, transcriptMdToPlain\(m\.transcript\), \{ rewrite: true \}\)/);
   assert.match(mainSrc, /writeNotes\(result\.meta, result\.transcriptMd, result\.transcriptPlain\)/, 'the first writing is as it was');
   const app = read('src/renderer/app.js');
@@ -373,7 +407,7 @@ test('renameSpeaker: two unnamed voices are joined without asking (a voice the t
 });
 
 test('merge reaches the store only as true, from the window\'s own arguments', () => {
-  assert.deepEqual(V.cleanRenameSpeakerCall('20261114-100000', 'Tom', 'Priya', true), { id: '20261114-100000', from: 'Tom', to: 'Priya', merge: true });
+  assert.deepEqual(V.cleanRenameSpeakerCall('20261114-100000', 'Tom', 'Priya', true), { id: '20261114-100000', from: 'Tom', to: 'Priya', merge: true, confirmRoom: false });
   assert.equal(V.cleanRenameSpeakerCall('20261114-100000', 'Tom', 'Priya').merge, false);
   assert.equal(V.cleanRenameSpeakerCall('20261114-100000', 'Tom', 'Priya', null).merge, false);
   for (const bad of ['yes', 1, {}, [true]]) assert.throws(() => V.cleanRenameSpeakerCall('20261114-100000', 'Tom', 'Priya', bad), (e) => e.message === 'Say whether to join the two speakers.');
@@ -381,8 +415,8 @@ test('merge reaches the store only as true, from the window\'s own arguments', (
 });
 
 test('main.js passes the person\'s name and aliases and the merge flag; the window asks twice before joining', () => {
-  assert.match(mainSrc, /handle\('meetings:renameSpeaker', \(id, from, to, merge\) => \{\s*const c = V\.cleanRenameSpeakerCall\(id, from, to, merge\);/);
-  assert.ok(mainSrc.includes('{ reserved: [me.name, ...(Array.isArray(me.aliases) ? me.aliases : [])], merge: c.merge }'));
+  assert.match(mainSrc, /handle\('meetings:renameSpeaker', \(id, from, to, merge, confirmRoom\) => \{\s*const c = V\.cleanRenameSpeakerCall\(id, from, to, merge, confirmRoom\);/);
+  assert.ok(mainSrc.includes('{ reserved: [me.name, ...(Array.isArray(me.aliases) ? me.aliases : [])], merge: c.merge, confirmRoom: c.confirmRoom }'));
   const app = read('src/renderer/app.js');
   assert.ok(app.includes("function editSpeaker(el, from, save, onError)"));
   assert.ok(app.includes("detail.querySelector('.titleline')"));
@@ -652,12 +686,15 @@ test('secrets: the key must be text, trimmed, one line, at most 500 characters; 
     const saved = [];
     const src = mainSrc.match(/handle\('secrets:set'[\s\S]*?\n  \}\);/)[0];
     const handlers = {};
-    new Function('handle', 'settings', 'V', 'publicSettings', src)((n, fn) => { handlers[n] = fn; }, { setSecret: (n, v) => saved.push([n, v]) }, V, () => 'settings');
-    return { saved, result: () => handlers['secrets:set'](name, value) };
+    let restarts = 0;
+    new Function('handle', 'settings', 'V', 'publicSettings', 'startAnswerReviewer', src)((n, fn) => { handlers[n] = fn; },
+      { setSecret: (n, v) => saved.push([n, v]) }, V, () => 'settings', () => { restarts++; });
+    return { saved, restarts: () => restarts, result: () => handlers['secrets:set'](name, value) };
   };
   const ok = run('anthropic', '  sk-1 ');
   assert.equal(ok.result(), 'settings');
   assert.deepEqual(ok.saved, [['anthropic', 'sk-1']]);
+  assert.equal(ok.restarts(), 1);
   assert.throws(run('anthropic', { a: 1 }).result, (e) => e.message === 'A key must be text.');
   assert.throws(run('evil', 'x').result, (e) => e.message === 'Unknown key name.');
   assert.throws(run({ toString: () => 'anthropic' }, 'x').result, (e) => e.message === 'Unknown key name.');
@@ -665,6 +702,7 @@ test('secrets: the key must be text, trimmed, one line, at most 500 characters; 
   const removed = run('openai', '');
   removed.result();
   assert.deepEqual(removed.saved, [['openai', '']]);
+  assert.equal(removed.restarts(), 0);
 });
 
 test('the window\'s own calls still pass the checks: a style as the Styles page sends it, a key as the Keys page sends it', () => {

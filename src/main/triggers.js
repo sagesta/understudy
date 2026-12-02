@@ -252,6 +252,9 @@ function otherPeople(others, mine) {
 const LEAD_WORDS = 'hey|hi|hello|ok(?:ay)?|so|and|but|well|alright|all right|oh|sorry|excuse me|pardon me|good morning|good afternoon|good evening|yes|yeah|yep|yup|right|now|um|uh|er|hmm|please';
 const LEAD = `(?:(?:${LEAD_WORDS}|thanks|thank you)[,\\u060C\\s]+)*`;
 const LEAD_NO_THANKS = `(?:(?:${LEAD_WORDS})[,\\u060C\\s]+)*`;
+// A name on its own can invite a reply. Keep thanks and audience lists as mentions.
+const CALL_LEAD = /^(?:(?:hey|hi|hello|oh|um|uh|excuse me|sorry)[,\s]+)*$/i;
+const SPOKEN_REQUEST = /^(?:(?:can|could|would|will) you\s+|(?:please\s+)?(?:explain|describe|outline|summarise|summarize|clarify|elaborate|tell us|tell me|walk us through|talk us through|give us|share your)\b)/i;
 // "Quick question for Ade:", "A question for Ade.", "This one is for Ade.", "For Ade:".
 const FOR_PREFIX = '(?:(?:(?:a|one|my|another)\\s+)?(?:(?:quick|small|short|fast)\\s+)?(?:question|one|ask|point|thing)\\s+for|(?:this|that|the next|my next)\\s+(?:one|question)\\s+is\\s+for|for)\\s+';
 // What may follow a name that is being spoken to: a comma, colon or dash (also
@@ -367,6 +370,7 @@ class Matcher {
     }
     const modal = this.beforeModal.exec(s);
     if (modal) take(0, modal[1]);
+    const requestText = start ? s.slice(spokenFrom) : modal ? s.slice(modal[0].length - modal[2].length).trim() : '';
     const opener = marked && this.beforeOpener ? this.beforeOpener.exec(s) : null;
     if (opener) take(0, opener[1]);
     const end = this.atEnd.exec(s);
@@ -408,6 +412,8 @@ class Matcher {
       you,
       handYou: hand.includes(YOU),
       onlyYou: Boolean(only) && only.includes(YOU),
+      callingYou: only?.length === 1 && only[0] === YOU && CALL_LEAD.test(s.slice(0, start[0].length - start[1].length)),
+      request: SPOKEN_REQUEST.test(requestText),
       others,
       onlyOthers: only ? only.filter((o) => o !== YOU) : [],
     };
@@ -446,7 +452,7 @@ function matcherFor(names, others) {
 // `p` is what parse() found in it.
 function classifyFlat(s, p) {
   const out = { asking: false, from: 0, to: s.length };
-  if (!s || FILLER_ONLY.test(s)) return out;
+  if (!s || p.callingYou || FILLER_ONLY.test(s)) return out;
   // Housekeeping ("Priya, can you hear me?" is ignored), unless it is spoken
   // to the user by name: "Ade, can you hear me?" is for Ade.
   if (!p.you && isLogistics(s.slice(p.spokenFrom))) return out;
@@ -470,6 +476,7 @@ function classifyFlat(s, p) {
     return out;
   }
   if (indirect) { out.asking = true; return out; }
+  if (p.request) { out.asking = true; return out; }
   if (last === '.' || last === '!' || last === '\u3002' || last === '\uFF01') return out; // punctuated as a statement
 
   if (p.bare) { out.asking = true; return out; } // a name and an opener, judged by shape in parse()
@@ -511,6 +518,10 @@ function mentionsAny(text, names) {
   });
 }
 
+function isNameCall(sentence, names) {
+  return Boolean(matcherFor(names, []).parse(flatten(canonical(sentence)).trim()).callingYou);
+}
+
 const MODES = ['manual', 'mine', 'questions', 'proactive'];
 
 // Returns { fire, question, mentioned, reason, ask, target, addressee, why, pass }.
@@ -544,7 +555,7 @@ function analyzeTurn(text, { names = [], mode = 'questions', others = [], contex
     const before = i > 0 ? rows[i - 1].p : null;
     if (row.p.you || row.p.handYou) res.mentioned = true;
     if (row.p.handYou) handedYouAt = i;
-    if (!row.c.asking) return;
+    if (!row.c.asking && !(before?.callingYou && SPOKEN_REQUEST.test(row.s))) return;
     lastAsk = i;
     if (row.p.you || (before && before.onlyYou)) { youAsk = i; youWhy = 'name'; }
     else if (row.p.handYou) { youAsk = i; youWhy = 'directed'; }
@@ -572,6 +583,13 @@ function analyzeTurn(text, { names = [], mode = 'questions', others = [], contex
     }
   }
 
+  // Give the substantive question precedence when a name and the question arrive together.
+  if (!res.question && rows.at(-1)?.p.callingYou) {
+    res.target = 'you'; res.why = 'name'; res.ask = shown.slice(rows.at(-1).a);
+    res.fire = mode !== 'manual';
+    res.reason = res.fire ? 'you were mentioned' : 'manual mode';
+    return res;
+  }
   if (mode === 'manual') { res.reason = 'manual mode'; return res; }
   if (res.question) {
     res.fire = mode === 'mine' ? res.target === 'you' : res.target !== 'other';
@@ -583,4 +601,4 @@ function analyzeTurn(text, { names = [], mode = 'questions', others = [], contex
   return res;
 }
 
-module.exports = { analyzeTurn, mentionsAny, splitSentences, classify, MODES };
+module.exports = { analyzeTurn, mentionsAny, splitSentences, classify, isNameCall, MODES };

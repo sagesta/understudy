@@ -26,11 +26,12 @@ Install and run it ([Install and run](#install-and-run)), then work down the che
   | Mode | Answers |
   |---|---|
   | On request | Only when you ask (shortcuts or buttons) |
-  | Mine | Questions meant for you |
+  | Mine | Direct calls of your name and questions meant for you |
   | Questions | Every question, except ones put to someone else by name (the default) |
   | Suggest | Also speaks up when something is worth raising |
 
   A question it chose not to answer shows as a one-line hint in the overlay ("Asked of Priya: ...") with an **Answer** button, for 30 seconds.
+- **What to say** shows the latest words it is responding to. A second click picks up a new question or clarification, and copying the answer leaves out the question. When the meeting overlay opens, the main window minimises.
 - **On request, from any window:** what to say next, your opinion, questions to ask, a catch-up on the last few minutes, an answer about what is on your screen, or a private typed question.
 - **Remembers the meeting.** When a question relates to something said earlier in the same meeting ("what did we agree about the rollback?"), the few most relevant earlier turns are added to the request, even two hours in. The whole transcript is never sent.
 - **Defers instead of guessing.** For status, ownership, dates and internal numbers ("who owns that?", "when will you finish?"), the answer is a short natural line such as "I don't have that in front of me, let me check and come back to you", not an invented fact.
@@ -48,6 +49,7 @@ Install and run it ([Install and run](#install-and-run)), then work down the che
 **After the meeting**
 
 - **Meeting files** in Markdown: summary, decisions, action items (yours and others'), open questions, notable details, a follow-up message, then the full transcript. A `_daily.md` roll-up is written per day. Untitled meetings are named from the conversation afterwards.
+- **Answer review.** After each meeting, Claude assesses how well Understudy's saved suggestions answered the questions. Open **Meetings > Answer history** to see the results over time. [Reviewing suggested answers](#reviewing-suggested-answers)
 - **Tickable action items.** Tick them off on the Meetings page (or ask Claude to). A tick is kept if you rewrite the notes. Follow-up lines you add go under "Updates".
 - **Rename a meeting** (click its title) and rename its speakers. The Meetings list refreshes itself when a file arrives from another PC or is changed by another program.
 - **Claude connector**: an MCP server so Claude Desktop or Claude Code can read your meetings, notes and problem reports, and tick off action items. See [Connecting Claude](#connecting-claude).
@@ -83,7 +85,7 @@ npm run dist
 
 The Home page has a checklist of five steps. Once they are all done it disappears and recent meetings take its place. In order:
 
-1. **Tell it who you are** (Settings > You). Your name, and other names you are called. A question containing any of them is treated as aimed at you.
+1. **Tell it who you are** (Settings > You). Enter your name and any nicknames or spellings you see in the transcript. In Mine, Questions and Suggest modes, a direct call such as “Hey Samuel” can prompt a reply by itself.
 2. **Add an AI key** (Settings > API keys). Anthropic, OpenAI or Gemini.
 3. **Add a speech key** (Settings > API keys). Deepgram, AssemblyAI, Groq or OpenAI. Each key is checked when you save it, and the **Test** button on Settings > Speech tries the provider again later. Keys are encrypted with your Windows account (DPAPI).
 4. **Add a folder of your notes** (Knowledge > Add folder). Use "Check what it finds" to see which passages a question would pull up. For a small folder of key facts (people, owners, current status), press **Always include** beside it: every file in it then goes with every answer, whole, up to 80 thousand characters, so a word search cannot miss it. Keep that folder short and current, and leave anything private out of it, because it is sent to your AI provider each time. The Knowledge screen says how old the newest file in it is, and asks you to check it when it is more than two weeks old. On Anthropic the always-include text is cached, so questions asked a few minutes apart read it back at a tenth of the price. A passage tagged `[VERIFY]` in your notes is treated as unconfirmed: the answer says so instead of stating it as fact.
@@ -100,7 +102,7 @@ Use headphones if you can. With loudspeakers the microphone also hears the call;
 Understudy Recorder sends audio from a recorder PC to your main Understudy PC over Tailscale. Choose **The recorder listens to** in **Settings > Other PC** for either arrangement:
 
 - The meeting plays on the recorder PC. Choose **The computer's audio**. Its computer audio is the other people. If wanted, its microphone carries your voice. **Your voice comes from** chooses the recorder PC's or the main PC's microphone. The Microphone switch in Settings > Speech controls whether your voice is captured.
-- The meeting plays aloud on another PC, such as a work PC where you cannot install anything. Put the recorder PC nearby and choose **The room, through its microphone**. This is the default. Its microphone hears everybody, including you. With speaker detection on, everybody is labelled Speaker 1, Speaker 2 and so on. Rename the speaker that is you. The main PC captures nothing. The Microphone and Computer audio switches in Settings > Speech are ignored in this mode.
+- The meeting plays aloud on another PC, such as a work PC where you cannot install anything. Put the recorder PC nearby and choose **The room, through its microphone**. This is the default. Its microphone hears everybody, including you. With speaker detection on, everybody is labelled Speaker 1, Speaker 2 and so on. Speaker names are optional. Claude reviews suggestions using the room conversation without needing to know who spoke. The main PC captures nothing. The Microphone and Computer audio switches in Settings > Speech are ignored in this mode.
 
 These settings are read when a meeting starts. End and restart a running meeting for a change to apply.
 
@@ -108,28 +110,17 @@ Understudy Recorder has its own one-click installer for the recorder PC.
 Build it with `npm run dist:recorder` to make `dist-recorder\Understudy Recorder Setup 0.1.0.exe`.
 The owner installs it by hand. The main Understudy installer is unchanged.
 
-Install Tailscale on both PCs and sign in to the same account.
-Turn off key expiry for both devices in Tailscale.
-On the main PC, open **Settings > Other PC**, turn it on and press **Find my Tailscale address** to fill in the address, choosing one if several are found.
-Press **Copy firewall command**, then run the copied command in an administrator PowerShell on the main PC to allow the saved port from Tailscale (`100.64.0.0/10`, or `fd7a:115c:a1e0::/48` for an IPv6 address).
-Press **Test connection** to check the setup without starting a meeting: this PC listens for 30 seconds and says whether the recorder reached it. Start the recorder first, or press the button and then open the recorder. A test stops by itself, and a meeting always takes priority over it.
+Install Tailscale on both PCs and sign in. Open **Settings > Other PC** on the main PC and turn on **Take the meeting audio from another PC**. Understudy selects a local Tailscale address. You can change it with **Find my Tailscale address**.
 
-Press **Copy recorder settings** on the main PC.
-Transfer the copied settings privately between the PCs if needed.
-On the recorder PC, open **Understudy Recorder** and press **Paste and connect** in its setup window.
-You can also paste into the masked text box and press **Connect**.
-The recorder saves the token encrypted with your Windows account.
-The packaged recorder keeps its data in `%APPDATA%\Understudy Recorder`.
-Turn on **Start with Windows** in the setup window or tray menu if wanted. It is off by default.
-Closing the window leaves the tray running. Choose **Open** in the tray menu to return to setup, or **Quit** to exit.
+Open **Understudy Recorder** on the other PC. It looks for the main PC on Tailscale. If it offers a choice, select the main PC. On the main PC, check the recorder's name and address and select **Allow recorder**. Its credential is saved with Windows encryption so it reconnects the next time. **Copy recorder settings** and **Paste and connect** are also available for manual setup.
 
-The recorder shows **Not connected** until a connection test or meeting is started on the main PC.
-The main PC's listener is only open during a test or meeting.
-Start the meeting on the main PC as usual.
-In computer audio mode, **Your voice comes from** defaults to **The other PC's microphone**. Choose **This PC's microphone** if you speak into the main PC's microphone.
-In room mode, the tray says **Sending audio from the microphone** while audio is sent.
-It stops capture when you pause, end the meeting or lose the connection.
-The tray icon always shows when audio is being sent.
+**Test connection** on the main PC checks whether the recorder can reach it. If Windows Firewall blocks the connection, **Copy firewall command** supplies a rule for the audio and pairing ports limited to Tailscale addresses. Run the copied command in an administrator PowerShell on the main PC.
+
+Before the meeting, choose **Test room microphone** on the recorder. Speak where you will sit and check that the meter moves. Start the meeting on the main PC. In room mode, the main PC shows the level of the audio arriving from the recorder. If either input fails in computer audio mode, the other can keep recording.
+
+Click **What to say** on either PC. Both displays show the same suggested answer as the main PC generates it. The recorder can stay connected between meetings. Audio capture ends when you pause, end the meeting, lose the connection or quit the recorder.
+
+Minimise the recorder to keep it on the Windows taskbar. Its window, tray menu and **Quit recorder** control let you reopen or stop it. Turn on **Start with Windows** if wanted. The packaged recorder keeps its data in `%APPDATA%\Understudy Recorder`.
 Running `Understudy.exe --recorder` with the main app still works.
 
 ## During a meeting
@@ -164,6 +155,16 @@ The risk with a copilot that sounds like you is that it states something about h
 3. **After the answer.** If a finished card states something in the present tense about how your company does things ("we already rotate keys"), and no file backs it, the card gets a muted line: "Mentions how your company does things: check it before you say it."
 
 This is a safety net, not a guarantee. The checks are rules over words, so they miss some cases and flag some harmless ones. Always glance at a card that shows the "check it" line, and treat any claim about your own company with care.
+
+## Reviewing suggested answers
+
+On the main PC, add your **Anthropic** key once in **Settings > API keys**. The main app uses the Anthropic API for reviews even if another provider writes your live answers. Connecting Claude Desktop is a separate option for browsing your meetings.
+
+After a meeting ends, open **Meetings**, choose the meeting and select **Answer review**. Each entry shows the timestamp, the captured question or discussion, and Understudy's suggestion. Claude labels it **On point**, **Missed the point** or **Unclear**, gives a reason, and suggests a change or identifies missing information where needed. For example, if someone asked when a rollout would finish and the suggestion explained the rollout steps, Claude could flag the missing deadline. **Meetings > Answer history** shows the counts and opens the individual meetings.
+
+For each assessment Understudy sends Anthropic the saved question, suggestion and short excerpts of nearby transcript text. Expand **What the room said next** to inspect the transcript. This works with one room microphone. The review assesses the suggestion without needing to identify who spoke or whether anyone used it.
+
+If a key is missing or a request fails, the review shows its status. Understudy retries temporary failures and resumes unfinished reviews when it next opens. **Retry review** tries again after you fix a problem. Completed assessments stay with their suggestions in the Meetings folder under `Answer Reviews`. Meetings recorded before Understudy saved suggestions still have their original transcripts and notes. Those files cannot recover the exact suggestion shown at the time.
 
 ## Providers
 
@@ -239,7 +240,7 @@ The Issues folder is always the sibling of the Notes folder. Your own knowledge 
 
 **Using several PCs.** Settings > Behaviour > **Sync between PCs**: choose a folder inside Google Drive (with Drive for desktop set to **Mirror files**), OneDrive or Dropbox. If the folder is not called Understudy and holds no Meetings or Notes folder, an Understudy folder is made inside it; Meetings, Notes and Issues then sit in there. If you already have meetings or notes, you are offered to copy them across (the originals stay where they are). On each other PC, choose the same folder. The app never talks to Google itself: Drive for desktop does the syncing, and the app only reads and writes files.
 
-What goes through the shared folder: meetings, notes (with the PC that wrote each), pasted screenshots and Issues reports. The Meetings list refreshes itself as files arrive.
+What goes through the shared folder: meetings, answer reviews (in the Meetings folder under `Answer Reviews`), notes (with the PC that wrote each), pasted screenshots and Issues reports. The Meetings list refreshes itself as files arrive.
 
 What is **never** synced, because it stays in `%APPDATA%\Understudy` or `%LOCALAPPDATA%\Understudy` on each PC: settings, API keys, your profile, custom styles, and the recovery copy of a running meeting (kept so that a crash does not lose it). Each PC has its own keys and settings; the path to the shared folder differs per PC.
 
@@ -300,7 +301,7 @@ Your files are read into a search index in the background when the app starts, a
 | Connector and files | The MCP server through a real MCP client (all 14 tools), the Claude configuration file, the Notes folder, the shared-folder setup and copy, the Issues folder |
 | Hardening | Security fixes, argument checking on every IPC channel, window size and place, error wording |
 
-**Tested by driving the real app** (`test/e2e/run.js`, `test/e2e/overlay-ui.js`; these use Playwright, which is not a project dependency and is installed separately): every page; a whole meeting with a stand-in speech service and a stand-in AI service, from microphone to saved notes; the overlay at its smallest size; the connector through a real MCP client; the shared-folder flow; notes and pasted screenshots; crash recovery.
+**Windows UI checks.** Run `npm run test:e2e` to drive a meeting from synthetic microphone audio through to saved notes and exercise the overlay, including copying an answer at its smallest window size. Playwright is a development dependency. The overlay test uses installed Edge when Playwright Chromium is unavailable. Both installer commands run these checks before packaging.
 
 **Verified on Windows earlier:** real computer-audio loopback capture, all six shortcuts, hiding the overlay from screen capture, the packaged app launching, and the installer building.
 

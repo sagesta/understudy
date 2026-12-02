@@ -23,7 +23,7 @@ class AssemblyAiStream extends EventEmitter {
     this.openedAt = 0;
     this.sessionSeconds = 0;
     this.reconnectTimer = null;
-    this.hasPartial = false;
+    this.partial = null; // newest interim while an older turn is still being formatted
   }
 
   url() {
@@ -60,7 +60,7 @@ class AssemblyAiStream extends EventEmitter {
       if (this.ws !== ws) return;
       if (this.openedAt) { this.sessionSeconds += (Date.now() - this.openedAt) / 1000; this.openedAt = 0; }
       this._settleUnformatted();
-      if (this.hasPartial) { this.hasPartial = false; this.emit('partial', ''); }
+      if (this.partial) { this.partial = null; this.emit('partial', ''); }
       if (this.closing || this.fatal) { this.emit('state', 'closed'); return; }
       // Close codes as published in AssemblyAI's own SDK.
       const FATAL = { 1008: 'the API key was not accepted', 4001: 'the API key was not accepted', 4002: 'the account has no credit', 4003: 'streaming is not available on this plan', 3009: 'too many sessions are open at once' };
@@ -90,16 +90,21 @@ class AssemblyAiStream extends EventEmitter {
     const order = msg.turn_order;
     const t = (msg.transcript || '').trim();
     if (this.doneTurns.has(order)) return;
+    if (msg.end_of_turn && this.unformatted && order > this.unformatted.order) this._settleUnformatted();
     if (msg.end_of_turn && (msg.turn_is_formatted || !/^universal-streaming/.test(this.opts.model))) {
       this._final(order, t);
     } else if (msg.end_of_turn) {
       // The formatted version of this turn normally follows; if it does not, use this one.
-      this._settleUnformatted();
+      if (this.unformatted) clearTimeout(this.unformatted.timer);
       this.unformatted = { order, text: t, timer: setTimeout(() => this._settleUnformatted(), 1500) };
-      if (t) { this.hasPartial = true; this.emit('partial', t); }
-    } else if (t) {
-      this.hasPartial = true;
-      this.emit('partial', t);
+      this._partial(order, t);
+    } else this._partial(order, t);
+  }
+
+  _partial(order, text) {
+    if (text && (!this.partial || order >= this.partial.order)) {
+      this.partial = { order, text };
+      this.emit('partial', text);
     }
   }
 
@@ -114,10 +119,10 @@ class AssemblyAiStream extends EventEmitter {
   _final(order, text) {
     if (this.unformatted && this.unformatted.order === order) { clearTimeout(this.unformatted.timer); this.unformatted = null; }
     this.doneTurns.add(order);
-    const hadPartial = this.hasPartial;
-    this.hasPartial = false;
-    if (text) this.emit('final', { text, speaker: null });
-    else if (hadPartial) this.emit('partial', '');
+    const previous = this.partial;
+    if (previous && order >= previous.order) this.partial = null;
+    if (text) this.emit('final', { text, speaker: null, ...(this.partial ? { remainingPartial: this.partial.text } : {}) });
+    else if (previous && !this.partial) this.emit('partial', '');
   }
 
   send(pcm) {

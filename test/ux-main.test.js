@@ -45,6 +45,8 @@ async function rig({ reply = {}, keys = NAMES, meetingActive = false, llmUrls, t
   const make = new Function('settings', 'meeting', 'llm', 'LLM_PROVIDERS', 'STT_PROVIDERS', 'createStream', 'sttOverride', 'createKeyChecker', 'probeKey',
     `${between('// Speech-to-text: open a stream', 'function handle(channel')}; return { sttConnectionTest, keyChecker };`);
   const llm = createLlm(settings, { allowBaseUrls: true });
+  // The desktop loads the live provider when its window opens, before Settings can check a key.
+  llm.warmLiveProvider();
   const meeting = { active: meetingActive };
   const real = make(settings, meeting, llm, LLM_PROVIDERS, STT_PROVIDERS, createStream, () => state.stt, (o) => K.createKeyChecker({ ...o, timeoutMs }), K.probeKey);
   return { mocks, state, meeting, settings, check: real.keyChecker(), close: () => Promise.all(Object.values(mocks).map((m) => m.close())) };

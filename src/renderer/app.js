@@ -43,7 +43,7 @@ let selectedMeeting = null;
 let meetingTab = 'notes';
 let selectedStyle = null;
 let profileStream = null;
-let onLevels = null;
+let onLevels = null, onCapture = null;
 let homeCtx = null;    // Home's start panel while it is showing: { styles, row, keys, steps }
 const notesState = new Map(); // meeting id -> 'working'
 const KEPT = 'Your ticks and updates are kept.'; // what the Rewrite notes button tells (the old ticks and updates are carried into the new notes)
@@ -98,7 +98,7 @@ function go(name, arg) {
   notesView = null;
   current = name;
   renderSeq += 1;
-  onLevels = null;
+  onLevels = onCapture = null;
   for (const b of document.querySelectorAll('#navitems button')) { b.classList.toggle('on', b.dataset.page === name); if (b.dataset.page === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); }
   page.scrollTop = 0;
   return pages[name](arg).catch(fail);
@@ -124,7 +124,7 @@ const pages = {};
 // The four ways to decide when it answers, shared by the Home menu and Settings > Behaviour.
 const MODES = [
   ['manual', 'On request', 'Only answers when you ask.'],
-  ['mine', 'Mine', 'Answers questions meant for you: by name, one-to-one, or after you spoke.'],
+  ['mine', 'Mine', 'Responds when someone calls your name or asks you a question.'],
   ['questions', 'Questions', 'Answers every question, except ones put to someone else by name.'],
   ['proactive', 'Suggest', 'Also speaks up when something is worth raising.'],
 ];
@@ -293,11 +293,24 @@ pages.home = async () => {
   let hero;
   if (live.active) {
     const me = h('div', { class: 'fill' }), them = h('div', { class: 'fill' });
-    onLevels = (l) => { me.style.width = `${Math.min(100, Math.sqrt(l.me) * 110)}%`; them.style.width = `${Math.min(100, Math.sqrt(l.them) * 110)}%`; };
+    onLevels = (l) => { me.style.width = `${Math.min(100, Math.sqrt(live.room ? Math.max(l.me || 0, l.them || 0) : l.me) * 110)}%`; them.style.width = `${Math.min(100, Math.sqrt(l.them) * 110)}%`; };
+    const captureLabel = h('span', { role: 'status' }), indicator = h('span', { class: 'dot' });
+    onCapture = (states = {}, messages = {}) => {
+      const values = Object.values(states);
+      const failed = ['them', 'me'].find((ch) => states[ch] === 'error' || states[ch] === 'lost');
+      let label = 'Listening';
+      if (live.paused) label = 'Paused: nothing is being recorded';
+      else if (failed) label = messages[failed] || (failed === 'them' && !live.room ? 'Computer audio unavailable' : 'Microphone unavailable');
+      else if (values.includes('waiting')) label = 'Waiting for recorder';
+      else if (values.includes('starting')) label = 'Starting audio';
+      captureLabel.textContent = label;
+      indicator.classList.toggle('pulse', label === 'Listening');
+    };
+    onCapture(live.capture, live.captureMessages);
     hero = h('section', { class: 'panel hero' },
       h('div', { class: `livehero${live.paused ? ' paused' : ''}` },
         h('div', { class: 'grow' },
-          h('div', { class: 'state' }, h('span', { class: `dot${live.paused ? '' : ' pulse'}` }), live.paused ? 'Paused: nothing is being recorded' : 'Listening'),
+          h('div', { class: 'state' }, indicator, captureLabel),
           h('h2', { text: live.meta.title }),
           h('div', { class: 'muted', text: `Started at ${live.meta.start}${live.room ? ' · in-person (microphone only)' : ''}` })),
         h('div', { class: 'big', id: 'heroclock', text: elapsed(live.meta.startMs) }),
@@ -369,10 +382,9 @@ pages.home = async () => {
 };
 
 // ====================================================================== Meetings
-// Everyone but you can be given a real name. "Them" is included: in a
-// one-to-one call without speaker separation it is exactly one person.
-function canRename(label) {
-  return String(label).toLowerCase() !== (S().me.name || 'Me').toLowerCase();
+// In a room recording every name is editable, including one assigned to the wrong voice.
+function canRename(label, room) {
+  return room === true || String(label).toLowerCase() !== (S().me.name || 'Me').toLowerCase();
 }
 
 // Swap a label for a small text box in place. Enter or leaving the box saves,
@@ -401,17 +413,23 @@ function editSpeaker(el, from, save, onError) {
   input.select();
 }
 
-function transcriptView(md, onRename) {
+function transcriptView(md, onRename, room) {
   const box = h('div', { class: 'transcript' });
+  let turnId = 0;
   const mine = (S().me.name || 'Me').toLowerCase();
   for (const para of String(md || '').split(/\n\s*\n/)) {
     const m = para.match(/^\*\*\[([^\]]+)\] ([^*]+?):\*\*\s*([\s\S]*)$/);
     if (m) {
+      if (isTranscriptGap(m[3].trim())) {
+        box.append(h('div', { class: 'blk muted', dataset: { turnId: ++turnId } }, h('span', { class: 'ts', text: m[1] }),
+          h('div', {}, h('b', { text: 'Transcript gap. ' }), m[3].trim().slice(1, -1))));
+        continue;
+      }
       const label = m[2];
-      const who = onRename && canRename(label)
+      const who = onRename && canRename(label, room)
         ? h('button', { type: 'button', class: 'who', title: 'Click to rename this speaker', 'aria-label': `Rename ${label}`, text: label, onclick: (e) => onRename(label, e.currentTarget) })
         : h('span', { class: 'who', text: label });
-      box.append(h('div', { class: `blk ${label.toLowerCase() === mine ? 'me' : `s${speakerSlot(label)}`}` }, h('span', { class: 'ts', text: m[1] }), h('div', {}, who, h('div', { class: 'txt', text: m[3] }))));
+      box.append(h('div', { class: `blk ${label.toLowerCase() === mine ? 'me' : `s${speakerSlot(label)}`}`, dataset: { turnId: ++turnId } }, h('span', { class: 'ts', text: m[1] }), h('div', {}, who, h('div', { class: 'txt', text: m[3] }))));
     } else if (para.trim()) box.append(h('p', { class: 'muted', text: para.replace(/^_|_$/g, '') }));
   }
   return box;
@@ -456,6 +474,62 @@ function notesDoc(notes, onTask) {
   return doc;
 }
 
+function focusTranscriptTurn(body, turnId) {
+  if (!turnId) return;
+  const turn = body.querySelector(`[data-turn-id="${turnId}"]`);
+  if (turn) { turn.tabIndex = -1; turn.focus({ preventScroll: true }); turn.scrollIntoView({ block: 'nearest' }); }
+}
+
+function answerReviewContent(entries, reviewStatus, transcript, openTranscript, retryReview) {
+  if (!entries.length) return h('div', { class: 'empty' }, icon('message', 30), h('b', { text: 'No saved suggestions for this meeting' }));
+  const turns = [...String(transcript || '').matchAll(/^\*\*\[[^\]\n]+\] [^\n]+?:\*\*[ \t]*(.*)$/gm)].map((match) => match[1]);
+  const box = h('div', { class: 'answer-reviews' });
+  const state = reviewStatus?.state || 'pending';
+  const messages = {
+    pending: 'Claude will assess the saved suggestions after the meeting.',
+    working: 'Claude is reviewing the suggestions against the meeting transcript.',
+    'needs-key': 'Add an Anthropic API key in Settings to let Claude review these suggestions.',
+    error: 'Claude could not finish the review.'
+  };
+  if (entries.some((entry) => !entry.assessment)) {
+    const canRetry = state === 'needs-key' || state === 'error';
+    const message = h('p', { role: 'status', text: reviewStatus?.message || messages[state] || 'The remaining suggestions are awaiting assessment.' });
+    const retry = btn('Retry review', 'refresh', async (e) => {
+      const button = e.currentTarget;
+      button.disabled = true;
+      try { await retryReview(); }
+      catch (err) { message.textContent = err.message || 'The review could not be retried.'; }
+      finally { button.disabled = false; }
+    });
+    box.append(h('div', { class: 'review-status' }, message,
+      state === 'needs-key' && btn('Open API keys', 'key', toSettings('keys')), canRetry && retry));
+  }
+  const verdicts = { 'on-point': 'On point', missed: 'Missed the point', unclear: 'Unclear' };
+  for (const entry of [...entries].reverse()) {
+    const { after, gap } = roomAroundSuggestion(turns, entry.anchor);
+    const targetTurn = after[0]?.turnId || gap?.turnId || entry.anchor?.at(-1)?.turnId;
+    const time = new Date(entry.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const assessment = entry.assessment;
+    const feedback = h('section', { class: 'review-assessment' },
+      h('h3', { text: 'Claude’s assessment' }),
+      assessment ? [h('strong', { class: 'review-verdict', dataset: { verdict: assessment.verdict }, title: assessment.model, text: verdicts[assessment.verdict] }),
+        h('p', { text: assessment.reason }), assessment.improvement && h('p', {}, h('b', { text: 'Improvement. ' }), assessment.improvement)]
+        : h('p', { class: 'muted', text: 'Awaiting assessment' }));
+    box.append(h('article', { class: 'review-entry' },
+      h('div', { class: 'muted review-time' }, icon('clock', 13), time, entry.partial && h('span', { class: 'pill warn', text: 'Partial suggestion' })),
+      h('h2', { text: entry.question || 'No question captured' }),
+      h('div', { class: 'review-suggestion' }, h('h3', { text: 'Understudy suggested' }), renderMarkdown(entry.text, { answer: true })),
+      h('details', { class: 'review-room' }, h('summary', { text: 'What the room said next' }),
+        after.length ? h('p', { class: 'muted', text: 'From the transcript after this suggestion appeared.' }) : null,
+        after.map(({ text }) => h('p', { text })),
+        gap ? h('p', { class: 'muted' }, h('b', { text: 'Transcript gap. ' }), gap.text.slice(1, -1))
+          : !after.length && h('p', { class: 'muted', text: 'No later transcript words are available for this suggestion.' }),
+        openTranscript && targetTurn && turns[targetTurn - 1] ? btn('Open in transcript', null, () => openTranscript(targetTurn), 'ghost') : null),
+      feedback));
+  }
+  return box;
+}
+
 pages.meetings = async (openId) => {
   const my = renderSeq;
   cfg = cfg || await call('settings:get');
@@ -468,17 +542,23 @@ pages.meetings = async (openId) => {
   const listBox = h('div');
   const detail = h('div', { class: 'detail' });
   const search = h('input', { type: 'search', placeholder: 'Search meetings', 'aria-label': 'Search meetings' });
+  // History can also open suggestions from a meeting that ended without a saved transcript.
+  let historyView = null;
+  const historyButton = btn('Answer history', 'message', () => { historyView = {}; drawList(); drawDetail(); });
 
-  const item = (m, hit) => h('button', { class: `item${m.id === selectedMeeting ? ' on' : ''}`, dataset: { id: m.id }, onclick: () => { selectedMeeting = m.id; drawList(); drawDetail(); } },
+  const item = (m, hit) => h('button', { class: `item${!historyView && m.id === selectedMeeting ? ' on' : ''}`, dataset: { id: m.id }, onclick: () => { historyView = null; selectedMeeting = m.id; drawList(); drawDetail(); } },
     h('span', { class: 't', text: m.title }),
     hit ? [h('span', { class: 'm' }, h('span', { class: 'pill', text: hit.label }), niceDate(hit.date)), h('span', { class: 'snip', text: hit.text })] : h('span', { class: 'm' }, `${m.start} · ${m.durationMin} min`, !m.hasNotes && (notesState.get(m.id) || m.notesWorking ? h('span', { class: 'pill warn', dataset: { notesPill: m.id }, text: notesMsg.get(m.id) || 'writing notes' }) : h('span', { class: 'pill warn', text: 'no notes' }))));
 
   let hits = null;
   let shown = null;      // the meeting the detail shows now, as meetings:get gave it (to see whether the file has changed since)
+  let shownWorking = false;
+  let shownReview = null;
   let detailSeq = 0;     // each drawing of the detail takes the next number: an older one that is still waiting for the file gives way
   let titleSaving = false;
   // Redraws the list where it is: the list's scroll position and the focused entry stay.
   function drawList() {
+    historyButton.setAttribute('aria-pressed', String(Boolean(historyView)));
     const box = listBox.parentElement;
     const top = box ? box.scrollTop : 0;
     const act = document.activeElement;
@@ -553,7 +633,7 @@ pages.meetings = async (openId) => {
   // there is being edited (it is looked at again at the next change otherwise).
   const editing = () => {
     const up = detail.querySelector('.updin');
-    return Boolean(detail.querySelector('.speaker-edit, .title-edit') || titleSaving || ticksPending || (up && (up.value || up.readOnly)) || (selectedMeeting && notesState.get(selectedMeeting) === 'working'));
+    return Boolean(detail.querySelector('.speaker-edit, .title-edit') || titleSaving || ticksPending || (up && (up.value || up.readOnly)) || (meetingTab !== 'review' && selectedMeeting && notesState.get(selectedMeeting) === 'working'));
   };
   const sameMeeting = (a, b) => a && b && a.notes === b.notes && a.transcript === b.transcript && JSON.stringify(a.meta) === JSON.stringify(b.meta);
   async function syncOnce() {
@@ -566,13 +646,22 @@ pages.meetings = async (openId) => {
     if (gone || !selectedMeeting) selectedMeeting = fresh[0] ? fresh[0].id : null;
     if (listChanged || gone) { if (search.value.trim().length >= 2) await runSearch(); else drawList(); }
     if (my !== renderSeq) return;
+    if (historyView) { await drawDetail(true); return; }
     if (gone || !had || (!shown && selectedMeeting)) { if (!editing()) await drawDetail(); return; }
     if (!selectedMeeting || editing()) return;
     const seq = detailSeq;
     let m;
     try { m = await call('meetings:get', selectedMeeting); } catch { return; } // gone since the list was read: the next pass sees it
-    if (my !== renderSeq || seq !== detailSeq || editing() || sameMeeting(shown, m)) return;
-    await drawDetail(true, m);
+    if (my !== renderSeq || seq !== detailSeq || editing()) return;
+    const working = notesState.get(selectedMeeting) === 'working' || Boolean(list.find((item) => item.id === selectedMeeting)?.notesWorking);
+    let review = null;
+    if (sameMeeting(shown, m) && shownWorking === working) {
+      if (meetingTab !== 'review') return;
+      // A sync client can replace only a review sidecar. Preserve the open view if it is also unchanged.
+      review = await readReview(selectedMeeting);
+      if (my !== renderSeq || seq !== detailSeq || editing() || JSON.stringify(review) === shownReview) return;
+    }
+    await drawDetail(true, m, null, review);
   }
   let syncing = false, syncAgain = false;
   async function sync() {
@@ -593,10 +682,11 @@ pages.meetings = async (openId) => {
   // A name that is refused (the person's own) is said in the line under the title, where the pills are, and stays
   // until the next try. The name of another speaker asks for a second step in the same place: a button that needs
   // a second click ("Merge into Priya N? Click again"), and only that second click joins the two.
-  function renameSpeaker(id, from, el) {
+  function renameSpeaker(id, from, el, legacy) {
+    let confirmRoom = false;
     const line = () => detail.querySelector('.titleline');
     if (line()) line().textContent = '';
-    const send = (to, merge) => call('meetings:renameSpeaker', id, from, to, merge).then((r) => {
+    const send = (to, merge) => call('meetings:renameSpeaker', id, from, to, merge, confirmRoom).then((r) => {
       toast(r && r.merged ? `Merged ${from} into ${r.merged}.` : `Renamed ${from} to ${to}${/[.!?]$/.test(to) ? '' : '.'}`); // "Priya N." must not end in ".."
       if (r && r.notesMentionOld) staleNotes.add(id); else staleNotes.delete(id);
       return drawDetail(true);
@@ -607,6 +697,12 @@ pages.meetings = async (openId) => {
       const msg = e.message || 'The name could not be changed.';
       const other = /^There is already a speaker called (.+) in this meeting\./.exec(msg);
       at.textContent = msg;
+      if (legacy && to && msg === 'That is your own name. Choose another.') {
+        at.append(' ', btn('This was a room recording', null, () => {
+          confirmRoom = true;
+          send(to, false).catch((err) => say(err, to));
+        }, 'ghost'));
+      }
       if (other && to) at.append(' ', armBtn(`Merge ${from} into ${other[1]}`, null, `Merge into ${other[1]}? Click again`, () => send(to, true).catch((err) => say(err, '')), 'ghost'));
     };
     editSpeaker(el, from, (to) => send(to, false).catch((e) => { say(e, to); }), null);
@@ -632,29 +728,114 @@ pages.meetings = async (openId) => {
     });
   }
 
-  async function drawDetail(keepScroll = false, given = null, status = null) {
+  function refreshReview(id) {
+    if (my !== renderSeq) return;
+    if (historyView ? (!historyView.meetingId || historyView.meetingId === id && !historyView.turnId) : (selectedMeeting === id && meetingTab === 'review')) return drawDetail(true);
+  }
+
+  function readReview(id) {
+    return Promise.all([call('meetings:answerReview', id), call('meetings:reviewStatus', id)]);
+  }
+
+  async function retryAnswerReview(id) {
+    await call('meetings:retryAnswerReview', id);
+    await refreshReview(id);
+  }
+
+  async function drawAnswerHistory(seq) {
+    const view = historyView;
+    const stale = () => my !== renderSeq || seq !== detailSeq;
+    try {
+      if (view.meetingId) {
+        const [[entries, reviewStatus], savedMeeting] = await Promise.all([
+          readReview(view.meetingId),
+          call('meetings:get', view.meetingId).catch((e) => {
+            if (e.message === 'That meeting file no longer exists.') return null;
+            throw e;
+          })
+        ]);
+        if (stale()) return;
+        const transcript = savedMeeting?.transcript || '';
+        const openTranscript = (turnId) => { view.turnId = turnId; drawDetail(); };
+        const body = h('div', { class: 'dbody scr' }, view.turnId && transcript
+          ? transcriptView(transcript)
+          : answerReviewContent(entries, reviewStatus, transcript, openTranscript, () => retryAnswerReview(view.meetingId)));
+        detail.replaceChildren(h('div', { class: 'inner' }, h('div', { class: 'dhead' },
+          h('h1', { text: savedMeeting?.meta.title || view.title }), h('p', { class: 'metaline muted', text: `${niceDate(view.date)} · ${view.start}` }),
+          h('div', { class: 'toolbar' }, view.turnId && btn('Back to answer review', null, () => { delete view.turnId; drawDetail(); }),
+            btn('All answer history', null, () => historyButton.click()))), body));
+        focusTranscriptTurn(body, view.turnId);
+        return;
+      }
+      const history = await call('meetings:answerHistory');
+      if (stale()) return;
+      const totals = { count: 0, onPoint: 0, missed: 0, unclear: 0, pending: 0 };
+      for (const summary of history) for (const key of Object.keys(totals)) totals[key] += summary[key];
+      const tally = (m) => `${m.count} suggestion${m.count === 1 ? '' : 's'} · ${m.onPoint} on point · ${m.missed} missed the point · ${m.unclear} unclear · ${m.pending} pending`;
+      const meetingsById = new Map(list.map((m) => [m.id, m]));
+      const rows = history.map((summary) => {
+        const meeting = meetingsById.get(summary.meetingId);
+        return h('button', { type: 'button', class: 'review-meeting', onclick: () => {
+          if (meeting) { historyView = null; selectedMeeting = summary.meetingId; meetingTab = 'review'; }
+          else historyView = summary;
+          drawList(); drawDetail();
+        } }, h('strong', { text: meeting?.title || summary.title }),
+        h('span', { class: 'muted', text: `${niceDate(summary.date, { year: 'numeric', month: 'short', day: 'numeric' })} · ${summary.start}` }),
+        h('span', { text: tally(summary) }));
+      });
+      detail.replaceChildren(h('div', { class: 'inner' }, h('div', { class: 'dhead' },
+        h('h1', { text: 'Answer history' }), totals.count ? h('p', { class: 'metaline', text: tally(totals) }) : null),
+        h('div', { class: 'dbody scr' }, rows.length ? rows : h('div', { class: 'empty' }, icon('message', 30),
+          h('b', { text: 'No saved suggestions yet' }), 'Suggestions shown during new meetings will appear here.'))));
+    } catch (e) {
+      if (!stale()) detail.replaceChildren(h('p', { class: 'empty', role: 'alert', text: e.message || 'Answer history could not be opened.' }));
+    }
+  }
+
+  async function drawDetail(keepScroll = false, given = null, status = null, savedReview = null) {
+    const seq = ++detailSeq;
+    if (historyView) {
+      const top = keepScroll ? detail.querySelector('.dbody')?.scrollTop : 0;
+      await drawAnswerHistory(seq);
+      if (my === renderSeq && seq === detailSeq && top) detail.querySelector('.dbody')?.scrollTo(0, top);
+      return;
+    }
     if (!selectedMeeting) {
       detail.replaceChildren(h('div', { class: 'empty' }, icon('calendar', 34), h('b', { text: 'No meetings yet' }), 'When a meeting ends it is saved here with its notes and full transcript, as a Markdown file in ', h('span', { class: 'mono', text: cfg.meetingsDir })));
       return;
     }
-    const seq = ++detailSeq;
     const oldBody = detail.querySelector('.dbody');
     const top = oldBody ? oldBody.scrollTop : 0; // a rename redraws the page in place, so keep the reader's spot
     const act = document.activeElement;
     const keepTask = act && detail.contains(act) && act.dataset ? act.dataset.task : undefined;
     const keepInput = Boolean(act && act.classList && act.classList.contains('updin'));
     let m = given;
-    if (!m) { try { m = await call('meetings:get', selectedMeeting); } catch (e) { detail.replaceChildren(h('div', { class: 'empty', text: e.message })); return; } }
+    if (!m) { try { m = await call('meetings:get', selectedMeeting); } catch (e) { if (my === renderSeq && seq === detailSeq) detail.replaceChildren(h('div', { class: 'empty', text: e.message })); return; } }
     if (my !== renderSeq || seq !== detailSeq) return;
     shown = m;
     const working = notesState.get(m.meta.id) === 'working' || Boolean((list.find((x) => x.id === m.meta.id) || {}).notesWorking);
+    shownWorking = working;
     const hasNotes = !/^_.*not been generated/m.test(m.notes);
-    const tabs = segmented([['notes', 'Notes'], ['transcript', 'Transcript']], meetingTab, (v) => { meetingTab = v; drawDetail(); });
+    const tabs = segmented([['notes', 'Notes'], ['transcript', 'Transcript'], ['review', 'Answer review']], meetingTab, (v) => { meetingTab = v; drawDetail(); });
     const id = m.meta.id;
-    const body = meetingTab === 'transcript' ? transcriptView(m.transcript, (from, el) => renameSpeaker(id, from, el))
+    let review = null;
+    if (meetingTab === 'review') {
+      try {
+        const snapshot = savedReview || await readReview(id);
+        if (my !== renderSeq || seq !== detailSeq) return;
+        const [entries, reviewStatus] = snapshot;
+        shownReview = JSON.stringify(snapshot);
+        review = answerReviewContent(entries, reviewStatus, m.transcript, (turnId) => {
+          meetingTab = 'transcript';
+          drawDetail(false, m, { turnId });
+        }, () => retryAnswerReview(id));
+      } catch (e) { if (my !== renderSeq || seq !== detailSeq) return; shownReview = null; review = h('p', { role: 'alert', text: e.message || 'These suggestions could not be opened.' }); }
+      if (my !== renderSeq || seq !== detailSeq) return;
+    }
+    const body = review || (meetingTab === 'transcript' ? transcriptView(m.transcript, (from, el) => renameSpeaker(id, from, el, m.meta.room === undefined), m.meta.room)
       : working ? h('div', {}, h('p', { class: 'muted', text: 'Writing the notes. The transcript is already saved.' }), h('p', { class: 'muted notesmsg', role: 'status', 'aria-live': 'polite', dataset: { notesMsg: id }, text: notesMsg.get(id) || '' }), h('div', { class: 'skeleton' }, h('i'), h('i'), h('i')))
         : hasNotes ? notesDoc(m.notes, (index, done, text, box) => tickTask(id, index, done, text, box))
-          : h('div', { class: 'empty' }, icon('file', 30), h('b', { text: 'No notes for this meeting' }), 'The transcript is saved. Notes can be written from it at any time.');
+          : h('div', { class: 'empty' }, icon('file', 30), h('b', { text: 'No notes for this meeting' }), 'The transcript is saved. Notes can be written from it at any time.'));
     const turnsCount = (m.transcript.match(/^\*\*\[/gm) || []).length;
     const bodyBox = h('div', { class: 'dbody scr' }, body);
     // Under the notes, outside what scrolls: add a line to the meeting without leaving the page.
@@ -686,34 +867,41 @@ pages.meetings = async (openId) => {
       h('div', { class: 'metaline' },
         h('span', { class: 'pill' }, icon('calendar', 12), niceDate(m.meta.date, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })),
         h('span', { class: 'pill' }, icon('clock', 12), `${m.meta.start}${m.meta.end ? `–${m.meta.end}` : ''} · ${m.meta.durationMin} min`),
-        m.meta.speakers.map((name) => canRename(name)
-          ? h('button', { type: 'button', class: 'pill speaker-pill', title: `Rename ${name}`, 'aria-label': `Rename ${name}`, onclick: (e) => renameSpeaker(id, name, e.currentTarget) }, icon('user', 12), name)
+        m.meta.speakers.map((name) => canRename(name, m.meta.room)
+          ? h('button', { type: 'button', class: 'pill speaker-pill', title: `Rename ${name}`, 'aria-label': `Rename ${name}`, onclick: (e) => renameSpeaker(id, name, e.currentTarget, m.meta.room === undefined) }, icon('user', 12), name)
           : h('span', { class: 'pill' }, icon('user', 12), name)),
         h('span', { class: 'pill' }, icon('message', 12), `${turnsCount} turn${turnsCount === 1 ? '' : 's'}`)),
       staleNotes.has(id) && !working && hasNotes
         ? h('div', { class: 'inline-notice', role: 'status' }, h('span', { text: 'The notes still use the old name.' }), btn('Rewrite notes', 'refresh', () => rewriteNotes(id), '', KEPT))
         : null,
       h('div', { class: 'toolbar' }, tabs, h('span', { class: 'grow' }),
-        meetingTab === 'notes'
+        meetingTab === 'review' ? null : meetingTab === 'notes'
           ? btn('Copy', 'copy', () => call('app:copy', m.notes).then(() => toast('Notes copied.')))
           : btn('Copy', 'copy', () => call('app:copy', m.transcript.replace(/\*\*/g, '')).then(() => toast('Transcript copied.'))),
-        btn(working ? 'Writing…' : hasNotes ? 'Rewrite notes' : 'Write notes', 'refresh', () => rewriteNotes(id), '', hasNotes ? KEPT : ''),
+        meetingTab !== 'review' && btn(working ? 'Writing…' : hasNotes ? 'Rewrite notes' : 'Write notes', 'refresh', () => rewriteNotes(id), '', hasNotes ? KEPT : ''),
         h('button', { class: 'ib', title: 'Show the file in Explorer', 'aria-label': 'Show file', onclick: () => call('meetings:reveal', m.meta.id) }, icon('folder', 16)))),
       bodyBox, footer));
     bodyBox.scrollTop = status && status.end ? bodyBox.scrollHeight : keepScroll ? top : 0;
+    focusTranscriptTurn(bodyBox, status?.turnId);
     if (keepInput && upIn) upIn.focus({ preventScroll: true });
     else if (keepTask !== undefined) { const again = detail.querySelector(`[data-task="${keepTask}"]`); if (again) again.focus({ preventScroll: true }); }
     if (status && status.end && upIn) upIn.focus({ preventScroll: true });
   }
 
   meetingsCtx = {
+    refreshReview,
     // A progress message arrived: change the words where they already are, without redrawing anything.
     progress(id, message) {
       for (const el of page.querySelectorAll('[data-notes-pill]')) if (el.dataset.notesPill === id) el.textContent = message || 'writing notes';
       for (const el of page.querySelectorAll('[data-notes-msg]')) if (el.dataset.notesMsg === id) el.textContent = message || '';
     },
     // The notes for this meeting started or stopped being written somewhere else: show it.
-    refresh(id) { drawList(); if (selectedMeeting === id) drawDetail(true); },
+    refresh(id) {
+      const item = list.find((entry) => entry.id === id);
+      if (item) item.notesWorking = notesState.get(id) === 'working';
+      drawList();
+      if (selectedMeeting === id) drawDetail(true);
+    },
     // A meeting file changed on disk, or the window came back to the front.
     sync,
   };
@@ -721,7 +909,7 @@ pages.meetings = async (openId) => {
   await drawDetail();
   if (my !== renderSeq) return;
   show(my, h('div', { class: 'split' },
-    h('div', { class: 'list scr' }, h('div', { class: 'searchbox' }, icon('search', 15), search), listBox),
+    h('div', { class: 'list scr' }, h('div', { class: 'searchbox' }, icon('search', 15), search), historyButton, listBox),
     detail));
 };
 
@@ -1506,7 +1694,7 @@ function speedSection(refreshPicker) {
 
 async function remotePanel() {
   const my = renderSeq;
-  const info = await call('remote:info');
+  const [info, problem] = await Promise.all([call('remote:info'), call('remote:status')]);
   if (my !== renderSeq) return null;
   const address = h('code', { class: 'mono', text: info.address || 'Enter the address first.' });
   // Read back accepted values so an invalid address or port never looks saved.
@@ -1536,7 +1724,8 @@ async function remotePanel() {
       let savedHost = '';
       const { port } = await call('remote:info').then((r) => ({ host: savedHost = '' } = r));
       const range = String(savedHost).includes(':') ? 'fd7a:115c:a1e0::/48' : '100.64.0.0/10';
-      await call('app:copy', `New-NetFirewallRule -DisplayName "Understudy recorder" -Direction Inbound -Protocol TCP -LocalPort ${port} -RemoteAddress ${range} -Action Allow`);
+      const pairingPort = port === 47616 ? 47617 : 47616;
+      await call('app:copy', `New-NetFirewallRule -DisplayName "Understudy recorder" -Direction Inbound -Protocol TCP -LocalPort ${port},${pairingPort} -RemoteAddress ${range} -Action Allow`);
       toast('Copied. Run it in an administrator PowerShell on this PC.');
     } catch (e) { fail(e); }
   }, 'small');
@@ -1573,6 +1762,7 @@ async function remotePanel() {
   ] : []));
   showVoice();
   const controls = h('div', { class: 'remote-controls', hidden: !info.enabled },
+    h('p', { class: 'help', id: 'recorder-connection-status', role: 'status', text: problem || '' }),
     field('The recorder listens to', segmented([['room', 'The room, through its microphone'], ['computer', "The computer's audio"]], info.listen, (listen) => save({ remote: { listen } }).then(showVoice).catch(fail)), 'Choose the room when the meeting plays out loud on another PC.'),
     voice,
     field("This PC's Tailscale address", [host, find], detected), field('Port', [port, firewall]), field('Recorder address', address),
@@ -1581,7 +1771,7 @@ async function remotePanel() {
       armBtn('Make a new token', null, 'Click again to replace the token', () => (async () => { await call('remote:newToken'); if (running) await call('remote:testCancel'); toast('New token made. Copy the recorder settings again.'); })().catch(fail), 'ghost danger')),
     h('p', { class: 'help foot', text: 'The old recorder will stop working when you make a new token.' }));
   return panel('Remote recorder', null, meetingChangeNote(),
-    toggle('Take the meeting audio from another PC', info.enabled, (v) => save({ remote: { enabled: v } }).then(() => { controls.hidden = !S().remote.enabled; testButton.disabled = !S().remote.enabled; if (!v && running) return call('remote:testCancel'); }).catch(fail)),
+    toggle('Take the meeting audio from another PC', info.enabled, (v) => update({ enabled: v }).then(() => { controls.hidden = !S().remote.enabled; testButton.disabled = !S().remote.enabled; }).catch(fail)),
     controls, h('div', { class: 'remote-test' }, testButton, status),
     h('p', { class: 'help foot', text: 'Audio goes to your speech provider, as it does on this PC.' }));
 }
@@ -1606,7 +1796,7 @@ pages.settings = async () => {
   if (settingsTab === 'you') {
     body = [panel('About you', 'Used to spot questions meant for you.',
       field('Your name', textInput(s.me.name, (v) => save({ me: { name: v.trim() } }), { placeholder: 'As people say it in meetings' })),
-      field('Also called', textInput((s.me.aliases || []).join(', '), (v) => save({ me: { aliases: v.split(',').map((x) => x.trim()).filter(Boolean) } }), { placeholder: 'Nicknames, surname, common mis-spellings' }), 'A question containing any of these is treated as aimed at you. Include how transcription tends to spell your name.'),
+      field('Also called', textInput((s.me.aliases || []).join(', '), (v) => save({ me: { aliases: v.split(',').map((x) => x.trim()).filter(Boolean) } }), { placeholder: 'Nicknames, surname, common mis-spellings' }), 'In Mine, Questions or Suggest mode, calling your name can prompt a reply. Include how transcription spells your name.'),
       field('Role', textInput(s.me.role, (v) => save({ me: { role: v.trim() } }), { placeholder: 'e.g. DevSecOps engineer, platform team' }))),
     panel('Appearance', null,
       field('Theme', segmented([['system', 'Match Windows'], ['dark', 'Dark'], ['light', 'Light']], s.appearance.theme, (v) => { applyTheme(v); save({ appearance: { theme: v } }); }), 'The overlay stays dark so it reads clearly over any window.'))];
@@ -1665,8 +1855,8 @@ pages.settings = async () => {
       h('ol', {},
         h('li', { text: 'Install Understudy Recorder on the PC that can hear or play the meeting.' }),
         h('li', { text: 'Install Tailscale on both PCs and sign in to the same account.' }),
-        h('li', { text: 'Press Copy recorder settings here, then Paste and connect in the recorder.' }),
-        h('li', { text: 'Start the meeting on this PC. The recorder shows Not connected until you start a test or a meeting.' })),
+        h('li', { text: 'Turn on the remote recorder above, then open Understudy Recorder on the other PC.' }),
+        h('li', { text: 'Allow the named recorder when this PC asks. It remembers the connection for future meetings.' })),
       h('p', { class: 'help foot', text: 'Understudy Recorder has a separate installer. Choose the source here in Settings > Other PC.' }))];
     if (my !== renderSeq) return;
   }
@@ -1768,18 +1958,29 @@ function problemsPanel() {
 // ====================================================================== events
 window.api.on((m) => {
   switch (m.type) {
+    case 'recorder-connection': {
+      const info = document.getElementById('recorder-connection-status');
+      if (info) info.textContent = m.message;
+      break;
+    }
     case 'state': {
       live = m; renderNav();
       for (const note of page.querySelectorAll('.next-meeting')) note.hidden = !live.active;
       if (current === 'home') go('home');
       break;
     }
+    case 'capture': if (onCapture) onCapture(m.status, m.messages); break;
     case 'levels': if (onLevels) onLevels(m.levels); break;
     case 'profile-delta': if (profileStream) profileStream(m.delta); break;
     case 'meeting-ended':
-      if (m.error) { toast(m.error, 'error', 20000); go('home'); }
-      else if (m.file) { notesState.set(m.id, 'working'); meetingTab = 'notes'; go('meetings', m.id); } // the page itself says the notes are being written
-      else { toast('The meeting ended with nothing said, so no file was written.', 'warn'); go('home'); }
+      if (m.error) { toast([m.error, m.reviewSaveError].filter(Boolean).join(' '), 'error', 20000); go('home'); }
+      else if (m.file) {
+        if (m.reviewSaveError) toast(m.reviewSaveError, 'warn', 20000);
+        notesState.set(m.id, 'working'); meetingTab = 'notes'; go('meetings', m.id);
+      } else {
+        toast(['The meeting ended without a saved transcript.', m.reviewSaveError].filter(Boolean).join(' '), 'warn', m.reviewSaveError ? 20000 : 6000);
+        go('home');
+      }
       break;
     case 'notes': {
       const was = notesState.get(m.id) === 'working';
@@ -1804,6 +2005,7 @@ window.api.on((m) => {
       go(m.page);
       break;
     }
+    case 'answer-review-updated': if (current === 'meetings') meetingsCtx?.refreshReview(m.id); break;
     case 'meetings-changed': if (current === 'meetings' && meetingsCtx) meetingsCtx.sync(); break;
     case 'recovered': toast(`${m.count} meeting${m.count === 1 ? ' was' : 's were'} recovered after the app closed unexpectedly.`, 'warn', 10000); break;
     case 'error': toast(m.message, 'error', 9000); break;

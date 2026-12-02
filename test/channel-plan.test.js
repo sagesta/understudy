@@ -38,11 +38,17 @@ for (const mic of [true, false]) for (const system of [true, false]) {
     const channels = [...(mic ? ['me'] : []), ...(system ? ['them'] : [])], room = mic && !system;
     const expected = { remote: false, micRemote: false, roomRemote: false, channels, localCapture: channels, room,
       audioMap: room ? { me: 'them' } : identity, error: channels.length ? '' : error };
-    for (const remote of [{ enabled: false, host: '127.0.0.1' }, { enabled: true, host: '' }, undefined]) {
+    for (const remote of [{ enabled: false, host: '127.0.0.1' }, undefined]) {
       assert.deepEqual(channelPlan({ audio: { captureMic: mic, captureSystem: system }, remote }), expected);
     }
   });
 }
+
+test('an enabled recorder with no local Tailscale address cannot silently open this PC’s microphone', () => {
+  const plan = channelPlan({ remote: { enabled: true, host: '' }, audio: { captureMic: true } });
+  assert.match(plan.error, /Tailscale/);
+  assert.deepEqual(plan.localCapture, []);
+});
 
 test('missing audio switches retain the default of both inputs being on', () => {
   assert.deepEqual(channelPlan({ audio: {} }), { remote: false, channels: ['me', 'them'],

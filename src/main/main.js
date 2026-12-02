@@ -11,13 +11,18 @@ const { createConnectionTest } = require('./remote-test');
 const { tailscaleAddresses } = require('./network-detect');
 const { channelPlan } = require('./channel-plan');
 const { createBridge } = require('./remote-bridge');
-const { createListener } = require('./remote-link');
+const { createListener: openRecorderSocket } = require('./remote-link');
+const { createRecorderHost } = require('./recorder-host');
+const { openPairingHost } = require('./recorder-pairing');
+const { mirrorRecorderAnswers } = require('./recorder-answers');
+const createListener = options => recorderHost.createListener(options);
 const { Library, buildSources, countNoteFiles } = require('./knowledge/library');
 const { createImageReader } = require('./knowledge/images');
 const inbox = require('./notes-inbox');
 const issues = require('./issues');
-const { MeetingStore, isSuperseded, useGeneratedTitle } = require('./meetings/store');
+const { MeetingStore, isSuperseded } = require('./meetings/store');
 const { watchMeetings } = require('./meetings/watch');
+const { createAnswerReviewJobs } = require('./meetings/answer-review-jobs');
 const { openForRewrite, rewriteSaved } = require('./meetings/carry-over');
 const { generateNotes, transcriptMdToPlain } = require('./meetings/notes');
 const { MeetingSession } = require('./session');
@@ -66,16 +71,18 @@ const PRELOAD = path.join(__dirname, '..', 'preload.js');
 const BUILTIN_PERSONALITIES = path.join(__dirname, '..', '..', 'personalities');
 
 let settings, remoteConfig, connectionTest, library, store, llm, meeting, imageReader;
+let recorderHost, recorderAnswers, addressRetry, recorderSetupError = '';
 let imageError = ''; // the first problem the picture reader reported during the current library pass
 let speedRun = null, speedLast = null; // the running model speed test (its AbortController) and the last finished result
 let appWin = null, overlayWin = null, captureWin = null;
-let captureStatus = { me: 'off', them: 'off' };
+let captureStatus = { me: 'off', them: 'off' }, captureMessages = {};
 let captureChannels = [];
 let capturePlan = null;
 let bridge = null; // fixed for the meeting, even if Settings changes while it is running
 let audioMap = { me: 'me', them: 'them' };
 let libraryBusy = null;
 let notesJobs = new Map();
+let answerReviews = null;
 let meetingsWatch = null; // tells the Meetings page when a meeting file changes on disk (meetings/watch.js)
 let liveCopy = null; // keeps _live-<PC>.md in the Meetings folder up to date while a meeting runs (live-copy.js)
 let tray = null;
@@ -370,18 +377,31 @@ function setupMedia() {
   });
 }
 
+function updateCapture(channels, message = '') {
+  for (const [channel, state] of Object.entries(channels)) {
+    if (state === 'lost' || state === 'error') captureMessages[channel] = message;
+    else delete captureMessages[channel];
+  }
+  captureStatus = { ...captureStatus, ...channels };
+  broadcast({ type: 'capture', status: captureStatus, message, messages: { ...captureMessages } });
+}
+
 async function startCapture(channels) {
   if (!captureWin) createCaptureWindow();
   if (captureWin.webContents.isLoading()) await new Promise((r) => captureWin.webContents.once('did-finish-load', r));
   const a = settings.get().audio;
   const opts = { mic: channels.includes('me'), system: channels.includes('them'), micDeviceId: a.micDeviceId || 'default' };
   // Run as a user gesture so screen-audio capture is allowed from a hidden window.
-  await captureWin.webContents.executeJavaScript(`window.startCapture(${JSON.stringify(opts)})`, true).catch((e) => broadcast({ type: 'error', where: 'capture', message: `Audio capture failed to start: ${e.message}` }));
+  await captureWin.webContents.executeJavaScript(`window.startCapture(${JSON.stringify(opts)})`, true).catch((e) => {
+    const message = `Audio capture failed to start: ${e.message}`;
+    updateCapture(Object.fromEntries(channels.map((channel) => [channel, 'error'])), message);
+    broadcast({ type: 'error', where: 'capture', message });
+  });
 }
 
 function stopCapture() {
   if (captureWin && !captureWin.isDestroyed()) captureWin.webContents.executeJavaScript('window.stopCapture && window.stopCapture()', true).catch(() => {});
-  captureStatus = { me: 'off', them: 'off' };
+  captureStatus = { me: 'off', them: 'off' }; captureMessages = {};
 }
 
 // ---------------------------------------------------------------- tray
@@ -410,8 +430,25 @@ function createTray() {
   } catch { tray = null; /* no notification area on this system */ }
 }
 
+function answerReviewModel() {
+  const { notes, live } = settings.get().llm;
+  return [notes, live].find(choice => choice?.provider === 'anthropic' && choice.model)?.model || LLM_PROVIDERS.anthropic.suggested.live;
+}
+
+function startAnswerReviewer() {
+  answerReviews?.close();
+  answerReviews = createAnswerReviewJobs({
+    store, llm, hasKey: () => Boolean(settings.getSecret('anthropic')),
+    getModel: answerReviewModel,
+    isLive: (id) => Boolean(meeting?.active && meeting.meta?.id === id),
+    notify: (id) => broadcast({ type: 'answer-review-updated', id }),
+  });
+  answerReviews.resume();
+}
+
 // The live copy hears how a meeting was saved once it has ended: its transcript is then replaced by a line saying where. Never throws.
 function liveEnded(r) {
+  if (!quitting && r?.meta?.id) answerReviews?.enqueue(r.meta.id);
   try { if (liveCopy) liveCopy.ended(r ? { file: r.file, turns: r.turns, error: r.saveError, title: r.meta && r.meta.title, end: r.meta && r.meta.end } : {}); } catch { /* the live copy never stops a meeting from ending */ }
 }
 
@@ -460,11 +497,24 @@ function registerShortcuts() {
   }
 }
 
+function showOverlayWindow(win) {
+  if (win.isDestroyed() || win.isVisible()) return;
+  win.showInactive();
+  if (meeting.active && appWin && !appWin.isDestroyed() && appWin.isVisible() && !appWin.isMinimized()) {
+    appWin.minimize();
+    if (process.platform === 'win32' && !appWin.isMinimized() && appWin.isVisible()) {
+      appWin.hide();
+      appWin.minimize();
+    }
+  }
+}
+
 function toggleOverlay(force) {
   if (!overlayWin || overlayWin.isDestroyed()) { if (!meeting.active) return; createOverlay(); }
   const show = force != null ? force : !overlayWin.isVisible();
-  if (show) overlayWin.showInactive();
-  else {
+  if (show) {
+    showOverlayWindow(overlayWin);
+  } else {
     overlayWin.hide();
     if (meeting.active && (!appWin || appWin.isDestroyed())) { createAppWindow(); appWin.minimize(); }
   }
@@ -504,6 +554,8 @@ async function runAction(action, params = {}) {
       if (!meeting.active || meeting.stopping) return null;
     }
     toggleOverlay(true);
+    const shared = recorderAnswers?.join(action);
+    if (shared) return shared;
     const card = meeting.runAction(action, params, { image });
     return card.id;
   } catch (e) {
@@ -539,21 +591,20 @@ async function _startMeeting({ title } = {}) {
     try {
       bridge = createBridge({ session: meeting, remoteConfig, settings, createListener, micRemote: plan.micRemote, roomRemote: plan.roomRemote,
         onHint: (message) => broadcast({ type: 'hint', message }),
-        onCaptureStatus: (state, hint) => {
+        onTranscriptGap: (channel, text) => meeting.recordAudioGap(channel, text),
+        onRoomLevel: (peak) => broadcast({ type: 'levels', levels: { me: 0, them: peak } }),
+        onCaptureStatus: (state, hint, channel) => {
           if (!['off', 'starting', 'on', 'lost', 'error'].includes(state)) return;
-          captureStatus.them = state;
-          if (plan.micRemote && !plan.roomRemote) captureStatus.me = state;
-          const msg = (state === 'error' || state === 'lost') && typeof hint === 'string' ? hint : '';
-          broadcast({ type: 'capture', status: captureStatus, message: msg });
+          const channels = {};
+          if (!channel || channel === 'them') channels.them = state;
+          if (plan.micRemote && !plan.roomRemote && (!channel || channel === 'me')) channels.me = state;
+          if (Object.keys(channels).length) updateCapture(channels, typeof hint === 'string' ? hint : '');
         },
         onState: (state) => {
-          if (!bridge || (state !== 'disconnected' && state !== 'waiting')) return;
-          const next = meeting.active && !meeting.paused && !meeting.stopping ? (state === 'disconnected' ? 'lost' : 'starting') : 'off';
-          if (captureStatus.them !== next || (plan.micRemote && !plan.roomRemote && captureStatus.me !== next)) {
-            captureStatus.them = next;
-            if (plan.micRemote && !plan.roomRemote) captureStatus.me = next;
-            broadcast({ type: 'capture', status: captureStatus, message: '' });
-          }
+          if (!bridge || !['connected', 'disconnected', 'waiting'].includes(state)) return;
+          if (!meeting.active || meeting.paused || meeting.stopping) return;
+          const next = state === 'connected' ? 'starting' : 'waiting';
+          updateCapture({ them: next, ...(plan.micRemote && !plan.roomRemote ? { me: next } : {}) });
         }
       });
       await bridge.open();
@@ -568,8 +619,11 @@ async function _startMeeting({ title } = {}) {
   if (bridge) bridge.setWanted('recording');
   try {
     const win = createOverlay();
-    win.once('ready-to-show', () => win.showInactive());
-    if (!win.webContents.isLoading()) win.showInactive();
+    if (win.webContents.isLoading()) {
+      win.once('ready-to-show', () => {
+        if (meeting.active && !meeting.stopping) showOverlayWindow(win);
+      });
+    } else showOverlayWindow(win);
     if (plan.localCapture.length) await startCapture(plan.localCapture);
   } catch (e) {
     if (bridge) { try { await bridge.close(); } catch { /* keep the original start error */ } bridge = null; }
@@ -601,7 +655,7 @@ async function _stopMeeting() {
   // Do not pull Understudy in front of the call that just ended: show it
   // without taking focus, or just flash the taskbar if it was minimised.
   if (appWin && !appWin.isDestroyed()) { if (appWin.isMinimized()) appWin.flashFrame(true); else appWin.showInactive(); } else { createAppWindow(); }
-  broadcast({ type: 'meeting-ended', id: result.meta.id, file: result.file, turns: result.turns, cost: result.cost, error: result.saveError || '' });
+  broadcast({ type: 'meeting-ended', id: result.meta.id, file: result.file, turns: result.turns, cost: result.cost, error: result.saveError || '', reviewSaveError: result.reviewSaveError || '' });
   if (result.file) writeNotes(result.meta, result.transcriptMd, result.transcriptPlain);
   return { id: result.meta.id, file: result.file, turns: result.turns };
 }
@@ -618,8 +672,7 @@ async function writeNotes(meta, transcriptMd, transcriptPlain, { rewrite = false
     // A rewrite tells the model which items are already ticked, so the follow-up does not promise them again.
     const savedNotes = rewrite ? openForRewrite(store, meta.id).notes : undefined;
     const notes = await generateNotes({ llm, name: settings.get().me.name, meta, transcriptPlain, savedNotes, signal: ac.signal, onProgress: (t) => broadcast({ type: 'notes', id: meta.id, status: 'working', message: t }) });
-    if (useGeneratedTitle(meta, notes.title)) meta.title = notes.title; // never a title the person typed (see store.js)
-    const file = rewrite ? rewriteSaved(store, meta, notes.notesMd, transcriptMd) : store.save(meta, notes.notesMd, transcriptMd);
+    const file = rewriteSaved(store, meta, notes.notesMd, transcriptMd, { initial: !rewrite, generatedTitle: rewrite ? '' : notes.title });
     broadcast({ type: 'notes', id: meta.id, status: 'done', file, title: meta.title });
     if (settings.get().library.includeMeetings !== false) reindexLibrary();
   } catch (e) {
@@ -715,6 +768,7 @@ const sharedFolder = createSharedFolder({
   commit: (next) => {
     settings.set({ meetingsDir: next.meetingsDir, notesDir: next.notesDir });
     store.dir = meetingsDir();
+    startAnswerReviewer();
     try { claude.refresh(claudeOpts()); } catch { /* Claude's config is left alone if it cannot be updated */ }
     reindexSoon();
   },
@@ -814,6 +868,41 @@ function repairSettings() {
   console.warn(`Settings repaired (wrong type): ${fixed.join(', ')}`);
 }
 
+function configureRecorder(rotatedToken) {
+  if (!recorderHost || quitting) return;
+  clearTimeout(addressRetry);
+  const updateError = message => {
+    if (message !== recorderSetupError) {
+      recorderSetupError = message;
+      broadcast({ type: 'recorder-connection', message });
+    }
+  };
+  try {
+    let { enabled, host, port } = settings.get().remote;
+    if (enabled && !host) {
+      host = tailscaleAddresses()[0];
+      if (host) settings.set({ remote: { host } });
+      else { addressRetry = setTimeout(configureRecorder, 15000); addressRetry.unref(); }
+    }
+    const config = enabled && host ? { host, port, token: remoteConfig.token() } : null;
+    updateError(enabled && !host ? 'Waiting for a local Tailscale address. Sign in to Tailscale on this PC.' : '');
+    return recorderHost.configure(config, rotatedToken);
+  } catch (err) {
+    updateError('Could not prepare recorder settings. ' + err.message);
+    addressRetry = setTimeout(configureRecorder, 15000); addressRetry.unref();
+    return recorderHost.configure(null, rotatedToken);
+  }
+}
+async function approveRecorder({ name, address }, signal) {
+  if (quitting || signal.aborted) return false;
+  const { response } = await dialog.showMessageBox({
+    type: 'question', title: 'Pair Understudy Recorder', message: 'Allow this recorder to connect?',
+    detail: name + ' (' + address + ') wants to send meeting audio here and display suggested answers. Allow it once to reconnect automatically.',
+    buttons: ['Decline', 'Allow recorder'], defaultId: 0, cancelId: 0, noLink: true, signal
+  });
+  return !quitting && !signal.aborted && response === 1;
+}
+
 function setupIpc() {
   ipcMain.on('audio', (e, channel, bytes) => {
     if (!captureWin || e.sender !== captureWin.webContents) return;
@@ -846,14 +935,14 @@ function setupIpc() {
     if (bridge) delete channels.them; // local microphone startup reports the unused computer audio as off
     const msg = typeof status.message === 'string' ? status.message.slice(0, 500) : '';
     if (!Object.keys(channels).length && !msg) return;
-    captureStatus = { ...captureStatus, ...channels };
-    broadcast({ type: 'capture', status: captureStatus, message: msg });
+    updateCapture(channels, msg);
     if (msg) broadcast({ type: 'error', where: 'capture', message: msg });
   });
 
   // Queue only the start of a test, so its wait never holds up a meeting and cannot race a meeting's bind.
   handle('remote:test', (...args) => { V.cleanRemoteArgs(...args); return serial(() => ({ reply: quitting ? { result: 'cancelled', message: 'Test stopped.' } : connectionTest.run() })).then(({ reply }) => reply); });
   handle('remote:testCancel', (...args) => { V.cleanRemoteArgs(...args); return serial(async () => { await connectionTest.cancel(); return true; }); });
+  handle('remote:status', (...args) => { V.cleanRemoteArgs(...args); return recorderSetupError || recorderHost.problem(); });
   handle('remote:info', (...args) => { V.cleanRemoteArgs(...args); return remoteConfig.info(); });
   handle('remote:detect', (...args) => { V.cleanRemoteArgs(...args); return { addresses: tailscaleAddresses() }; });
   handle('remote:newToken', (...args) => { V.cleanRemoteArgs(...args); return remoteConfig.newToken(); });
@@ -862,7 +951,11 @@ function setupIpc() {
   handle('settings:get', () => publicSettings());
   handle('settings:set', (raw) => {
     const { patch, refused } = settable(raw);
+    const oldReviewModel = patch.llm ? answerReviewModel() : null;
     settings.set(patch);
+    if (patch.remote) configureRecorder();
+    if (patch.llm?.live) setImmediate(() => llm.warmLiveProvider());
+    if (patch.llm && oldReviewModel !== answerReviewModel()) startAnswerReviewer();
     if (patch.shortcuts) registerShortcuts();
     if (patch.library) reindexLibrary();
     if (patch.sync && liveCopy) liveCopy.settingChanged();
@@ -875,6 +968,7 @@ function setupIpc() {
   handle('secrets:set', (name, value) => {
     if (!['anthropic', 'openai', 'gemini', 'deepgram', 'assemblyai', 'groq'].includes(name)) throw new Error('Unknown key name.');
     settings.setSecret(name, V.cleanSecretValue(value)); // text, trimmed, one line, at most 500 characters; '' removes the key
+    if (name === 'anthropic') startAnswerReviewer();
     return publicSettings();
   });
   handle('models:list', (provider) => {
@@ -969,7 +1063,7 @@ function setupIpc() {
   handle('meeting:stop', () => stopMeeting());
   handle('meeting:pause', async () => { await pauseMeeting(); return meeting.snapshot(); });
   handle('meeting:resume', async () => { await resumeMeeting(); return meeting.snapshot(); });
-  handle('meeting:state', () => ({ ...meeting.snapshot(), capture: captureStatus, personalities: listPersonalities().map(({ id, name, description }) => ({ id, name, description })), shortcuts: settings.get().shortcuts, models: { live: llm.describe('live') } }));
+  handle('meeting:state', () => ({ ...meeting.snapshot(), capture: captureStatus, captureMessages: { ...captureMessages }, personalities: listPersonalities().map(({ id, name, description }) => ({ id, name, description })), shortcuts: settings.get().shortcuts, models: { live: llm.describe('live') } }));
   handle('meeting:action', (action, params) => { const c = V.cleanActionCall(action, params, ACTIONS); return runAction(c.action, c.params); });
   handle('meeting:cancelCard', (id) => { meeting.cancelCard(id, false); return true; });
   handle('meeting:set', (arg) => {
@@ -998,6 +1092,10 @@ function setupIpc() {
       }
     }
   });
+  handle('meetings:answerHistory', (...args) => { V.cleanNoArgs(...args); return store.listAnswerReviews(); });
+  handle('meetings:answerReview', (id, ...extra) => { V.cleanNoArgs(...extra); return store.getAnswerReview(V.meetingId(id)); });
+  handle('meetings:reviewStatus', (id, ...extra) => { V.cleanNoArgs(...extra); return answerReviews.status(V.meetingId(id)); });
+  handle('meetings:retryAnswerReview', (id, ...extra) => { V.cleanNoArgs(...extra); return answerReviews.retry(V.meetingId(id)); });
   handle('meetings:get', (id) => { const m = store.find(V.meetingId(id)); if (!m) throw new Error('That meeting file no longer exists.'); return m; });
   handle('meetings:regenerate', async (id) => {
     // Refused here, before the model is asked for anything, when the saved file cannot be read as it should be.
@@ -1007,12 +1105,12 @@ function setupIpc() {
     await writeNotes(meta, m.transcript, transcriptMdToPlain(m.transcript), { rewrite: true });
     return true;
   });
-  handle('meetings:renameSpeaker', (id, from, to, merge) => {
-    const c = V.cleanRenameSpeakerCall(id, from, to, merge);
+  handle('meetings:renameSpeaker', (id, from, to, merge, confirmRoom) => {
+    const c = V.cleanRenameSpeakerCall(id, from, to, merge, confirmRoom);
     if (notesJobs.has(c.id)) throw new Error('Notes for this meeting are still being written. Try again when they are done.');
     // The person's own name (and aliases) is never given to another speaker; another speaker's name only with `merge`.
     const me = settings.get().me;
-    const r = store.renameSpeaker(c.id, c.from, c.to, { reserved: [me.name, ...(Array.isArray(me.aliases) ? me.aliases : [])], merge: c.merge });
+    const r = store.renameSpeaker(c.id, c.from, c.to, { reserved: [me.name, ...(Array.isArray(me.aliases) ? me.aliases : [])], merge: c.merge, confirmRoom: c.confirmRoom });
     if (settings.get().library.includeMeetings !== false) reindexLibrary();
     return r;
   });
@@ -1023,6 +1121,7 @@ function setupIpc() {
     if (r.canceled) return publicSettings();
     settings.set({ meetingsDir: r.filePaths[0] });
     store.dir = meetingsDir();
+    startAnswerReviewer();
     try { claude.refresh(claudeOpts()); } catch { /* Claude's config is left alone if it cannot be updated */ }
     reindexLibrary();
     return publicSettings();
@@ -1131,12 +1230,18 @@ if (!app.requestSingleInstanceLock()) {
       decrypt: (b) => safeStorage.decryptString(b),
     }, { requireEncryption: true });
     repairSettings();
-    remoteConfig = createRemoteConfig({ settings, clipboard });
+    remoteConfig = createRemoteConfig({ settings, clipboard, onTokenChanged: configureRecorder });
+    recorderHost = createRecorderHost({ createListener: openRecorderSocket, openPairingHost, approve: approveRecorder,
+      onRequest: () => recorderAnswers?.request(), onReady: () => recorderAnswers?.publish(),
+      onProblem: message => broadcast({ type: 'recorder-connection', message: recorderSetupError || message }) });
     connectionTest = createConnectionTest({ remoteConfig, settings, createListener, isMeetingRunning: () => Boolean(meeting && meeting.active) });
     library = new Library();
     // The autosave of a running meeting: if it cannot be kept, or works again, the overlay says so (a 'hint').
     store = new MeetingStore(meetingsDir(), liveDir(), { onLiveProblem: (message) => broadcast({ type: 'hint', message }) });
-    meetingsWatch = watchMeetings(() => store.dir, () => broadcast({ type: 'meetings-changed' }));
+    meetingsWatch = watchMeetings(() => store.dir, () => {
+      answerReviews?.resume();
+      broadcast({ type: 'meetings-changed' });
+    });
     llm = createLlm(settings, { allowBaseUrls: DEV });
     // Pictures in the library folders are described by the notes model, only while the switch is on; each is
     // read once (the description is kept in the data folder by the hash of the picture).
@@ -1150,6 +1255,9 @@ if (!app.requestSingleInstanceLock()) {
     });
     library.imageReader = imageReader;
     meeting = new MeetingSession({ settings, library, store, llm, getProfile: readProfile, getPersonality: personalityText, sttBaseUrl: sttOverride() });
+    recorderAnswers = mirrorRecorderAnswers({ meeting, available: () => bridge?.state().wanted === 'recording',
+      send: value => recorderHost.sendAnswer(value), ask: () => runAction('say') });
+    configureRecorder();
     for (const ev of ['state', 'partial', 'turn', 'card', 'card-delta', 'card-done', 'card-remove', 'mention', 'error', 'cost', 'stt-state', 'speakers', 'speaker-suggestion', 'speaker-suggestion-clear', 'hint', 'passed', 'passed-clear']) {
       meeting.on(ev, (payload) => broadcast({ type: ev, ...payload }));
     }
@@ -1168,7 +1276,7 @@ if (!app.requestSingleInstanceLock()) {
     liveCopy.startUp(); // a file left saying "listening" by a crash is closed
 
     trayHint = createTrayHint({ meeting, send: broadcast });
-    meeting.on('mention', () => { if (overlayWin && !overlayWin.isDestroyed() && !overlayWin.isVisible()) overlayWin.showInactive(); });
+    meeting.on('mention', () => { if (overlayWin) showOverlayWindow(overlayWin); });
 
     // A meeting nobody is speaking in any more was probably left running.
     meeting.on('idle-warning', ({ inMinutes }) => broadcast({ type: 'hint', message: `Nobody has spoken for a while. The meeting will end and be saved in about ${inMinutes} minutes unless someone does.` }));
@@ -1181,6 +1289,7 @@ if (!app.requestSingleInstanceLock()) {
     // Counts of problems that keep happening are written about once a minute, and as the app quits.
     setInterval(() => issueReporter.flush(), 60000).unref();
     createAppWindow();
+    appWin.webContents.once('did-finish-load', () => setImmediate(() => llm.warmLiveProvider()));
     // A settings or keys file that could not be read was set aside and the defaults are in use: the person is told
     // once, when the window has loaded (a message sent before that would reach nobody), and the record is cleared.
     appWin.webContents.once('did-finish-load', () => setTimeout(() => {
@@ -1194,6 +1303,7 @@ if (!app.requestSingleInstanceLock()) {
     // If Claude was connected by an earlier install or folder, point it at this one.
     try { claude.refresh(claudeOpts()); } catch { /* not connected, or not writable */ }
     const recovered = store.recoverOrphans(null);
+    startAnswerReviewer();
     // An unfinished meeting that could not be turned into a file stays where it is: recorded as a problem (once, however often the app starts).
     try { if (store.liveDir && fs.readdirSync(store.liveDir).some((f) => f.endsWith('.jsonl'))) reportCaught({ name: 'CrashRecoveryError', message: 'An unfinished meeting could not be recovered at startup.' }, 'recovery'); } catch { /* no such folder: nothing to recover */ }
     if (recovered.length) setTimeout(() => broadcast({ type: 'recovered', count: recovered.length }), 1500);
@@ -1201,6 +1311,6 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('window-all-closed', () => { if ((!meeting || (!meeting.active && !meeting.stopping)) && !notesJobs.size) app.quit(); });
-  app.on('before-quit', (e) => { if (!quitting && (bridge || (meeting && (meeting.active || meeting.stopping)) || (connectionTest && connectionTest.active()))) { e.preventDefault(); quitApp(); return; } if (library) library.unwatch(); if (liveCopy) liveCopy.close(); if (meetingsWatch) meetingsWatch.stop(); issueReporter.flush(true); });
+  app.on('before-quit', (e) => { if (!quitting && (bridge || (meeting && (meeting.active || meeting.stopping)) || (connectionTest && connectionTest.active()))) { e.preventDefault(); quitApp(); return; } clearTimeout(addressRetry); recorderHost?.close().catch(() => {}); answerReviews?.close(); if (library) library.unwatch(); if (liveCopy) liveCopy.close(); if (meetingsWatch) meetingsWatch.stop(); issueReporter.flush(true); });
   app.on('will-quit', () => globalShortcut.unregisterAll());
 }

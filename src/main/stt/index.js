@@ -18,14 +18,50 @@ class GatedStream extends EventEmitter {
   constructor(inner, sampleRate) {
     super();
     this.inner = inner;
+    this.sampleRate = sampleRate;
+    this.speechEnd = this.wordsThrough = this.finalThrough = this.finalWordsThrough = 0;
+    inner.on('progress', (end, words, final) => {
+      if (words) this.wordsThrough = Math.max(this.wordsThrough, end);
+      if (final) {
+        this.finalThrough = Math.max(this.finalThrough, end);
+        if (words) this.finalWordsThrough = Math.max(this.finalWordsThrough, end);
+        // A blank final can withdraw the interim words that were on screen.
+        else if (end >= this.wordsThrough) this.wordsThrough = this.finalWordsThrough;
+      }
+      this.emit('progress');
+    });
     this.gate = new VoiceGate({ sampleRate, hangoverMs: 1000, preRollMs: 400 });
     for (const ev of ['partial', 'final', 'state', 'error']) inner.on(ev, (...a) => this.emit(ev, ...a));
   }
   start() { this.inner.start(); }
   send(pcm) {
     const r = this.gate.process(pcm);
-    if (r.audio) this.inner.send(r.audio);
+    if (r.audio) {
+      this.inner.send(r.audio);
+      // Deepgram's cursor counts transmitted audio. Omit the gate's trailing silence from the click target.
+      const sent = this.inner.audioSeconds + (this.inner.queuedBytes || 0) / (2 * this.sampleRate);
+      this.speechEnd = Math.max(this.speechEnd, sent - this.gate.quiet * this.gate.frame / this.sampleRate);
+    }
     if (r.closed && this.inner.finalize) this.inner.finalize();
+  }
+  whenSpeechReady(signal) {
+    const target = this.speechEnd - 0.001;
+    if (this.wordsThrough >= target) return null;
+    return new Promise((resolve, reject) => {
+      const finish = error => {
+        this.off('progress', check);
+        signal.removeEventListener('abort', abort);
+        if (error) reject(error); else resolve();
+      };
+      const abort = () => finish(signal.reason);
+      const check = () => {
+        if (this.wordsThrough >= target) finish();
+        else if (this.finalThrough >= target) finish(new Error('The latest speech was unclear. Check the transcript and try again.'));
+      };
+      this.on('progress', check);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort(); else check();
+    });
   }
   stop() { return this.inner.stop(); }
   get audioSeconds() { return this.inner.audioSeconds; }

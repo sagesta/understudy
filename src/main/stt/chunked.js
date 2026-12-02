@@ -67,6 +67,7 @@ class ChunkedStream extends EventEmitter {
     this.stopWaitMs = stopWaitMs;
     this.inflight = 0;
     this.order = [];          // every clip not yet delivered, oldest first: queued | running | done
+    this.clipId = 0;
     this.pausedUntil = 0;     // a 429 told us to wait until then
     this.limitedUntil = 0;
     this.pumpTimer = null;
@@ -92,10 +93,37 @@ class ChunkedStream extends EventEmitter {
     let p = 0; for (const a of this.parts) { pcm.set(a, p); p += a.length; }
     this.parts = []; this.samples = 0;
     const seconds = pcm.length / this.opts.sampleRate;
-    if (seconds < 0.35) { this.emit('partial', ''); return; }
-    this.order.push({ pcm, seconds, at: this.clock.now(), state: 'queued', attempts: 0, billed: false, res: null });
+    const id = ++this.clipId;
+    if (seconds < 0.35) {
+      this.order.push({ id, seconds, state: 'done', res: { text: '' } });
+      this._deliver();
+      return;
+    }
+    this.order.push({ id, pcm, seconds, at: this.clock.now(), state: 'queued', attempts: 0, billed: false, res: null });
     this._enforceLimits();
     this._pump();
+  }
+
+  // A click during an utterance waits for its natural cut. Later clips need not
+  // finish first, and repeated clicks do not chop a word in half or resend audio.
+  whenSpeechReady(signal) {
+    if (!this.samples && !this.order.length) return null;
+    const target = this.clipId + (this.samples ? 1 : 0);
+    return new Promise((resolve, reject) => {
+      const finish = (error) => {
+        this.off('delivered', delivered);
+        signal.removeEventListener('abort', aborted);
+        if (error) reject(error); else resolve();
+      };
+      const aborted = () => finish(signal.reason);
+      const delivered = (id, missed) => {
+        if (missed) finish(new Error('Some of the latest speech could not be transcribed. Check the transcript and try again.'));
+        else if (id >= target) finish();
+      };
+      this.on('delivered', delivered);
+      signal.addEventListener('abort', aborted, { once: true });
+      if (signal.aborted) aborted();
+    });
   }
 
   // Drops the oldest waiting clips until the backlog is within limits. The
@@ -108,8 +136,8 @@ class ChunkedStream extends EventEmitter {
       secs -= old.seconds;
       const at = this.order.indexOf(old);
       const before = this.order[at - 1];
-      if (before && before.gap) { before.seconds += old.seconds; this.order.splice(at, 1); } // one marker per unbroken run
-      else this.order[at] = { gap: true, state: 'done', seconds: old.seconds, res: null };
+      if (before && before.gap) { before.id = old.id; before.seconds += old.seconds; this.order.splice(at, 1); } // one marker per unbroken run
+      else this.order[at] = { id: old.id, gap: true, state: 'done', seconds: old.seconds, res: null };
       this._noteDrop();
     }
   }
@@ -178,7 +206,7 @@ class ChunkedStream extends EventEmitter {
       if (next.state !== 'queued' || job.seconds + next.seconds > MERGE_MAX_S) break;
       const pcm = new Int16Array(job.pcm.length + next.pcm.length);
       pcm.set(job.pcm, 0); pcm.set(next.pcm, job.pcm.length);
-      job.pcm = pcm; job.seconds += next.seconds; job.at = next.at; // `at`: when the newest speech in it ended
+      job.pcm = pcm; job.seconds += next.seconds; job.at = next.at; job.id = next.id; // keep the end of the newest clip
       this.order.splice(at, 1);
     }
   }
@@ -212,6 +240,7 @@ class ChunkedStream extends EventEmitter {
       if (job.gap) {
         const s = Math.max(1, Math.round(job.seconds));
         this.emit('final', { text: `[Transcription fell behind here, so about ${s} second${s === 1 ? '' : 's'} of speech was skipped.]`, speaker: null, gap: true });
+        this.emit('delivered', job.id, true);
         continue;
       }
       const res = job.res;
@@ -225,6 +254,7 @@ class ChunkedStream extends EventEmitter {
         if (text && !isPhantom(text, job.seconds)) this.emit('final', { text, speaker: null });
         else this.emit('partial', '');
       }
+      this.emit('delivered', job.id, Boolean(res.error));
     }
     if (!this.order.length) {
       const waiters = this.idleWaiters; this.idleWaiters = [];

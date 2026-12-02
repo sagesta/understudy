@@ -5,7 +5,7 @@ const { isIP } = require('node:net');
 const { fileURLToPath } = require('node:url');
 
 const STATES = new Set(['off', 'starting', 'on', 'lost', 'error']);
-const LABELS = { unset: 'Not set up', disconnected: 'Not connected', waiting: 'Connected, waiting', sending: 'Sending audio', sendingMic: 'Sending audio and microphone', sendingRoom: 'Sending audio from the microphone', paused: 'Paused' };
+const LABELS = { unset: 'Not set up', disconnected: 'Not connected', waiting: 'Connected, waiting', captureError: 'Audio capture interrupted', sending: 'Sending audio', sendingMic: 'Sending audio and microphone', sendingRoom: 'Sending audio from the microphone', paused: 'Paused' };
 class ConfigError extends Error {}
 function isTailscaleOrLoopback(raw) {
   if (typeof raw !== 'string' || !raw || raw.length > 45 || raw.includes('%')) return false;
@@ -87,7 +87,7 @@ function createConfig({ dir, safeStorage }) {
     },
     log(line) {
       // A closed vocabulary also prevents an old or edited log from retaining private text.
-      const valid = (s) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (Not set up|Not connected|Connected, waiting|Sending audio|Sending audio and microphone|Sending audio from the microphone|Paused)$/.test(s);
+      const valid = (s) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (Not set up|Not connected|Connected, waiting|Audio capture interrupted|Sending audio|Sending audio and microphone|Sending audio from the microphone|Paused)$/.test(s);
       if (!valid(line)) return;
       try {
         let lines = [];
@@ -100,33 +100,47 @@ function createConfig({ dir, safeStorage }) {
 }
 
 function createRecorder({ createSender, capture, config, tray, now = Date.now }) {
-  let current = null, sender = null, connected = false, recording = false, paused = false, sending = false;
-  let started = false, closed = false, linkGen = 0, captureGen = 0, mic = false, room = false, captureState = 'off', notice = '', lastState;
+  let current = null, sender = null, connected = false, recording = false, paused = false;
+  let started = false, closed = false, linkGen = 0, captureGen = 0, mic = false, room = false, notice = '', lastState;
+  const sending = new Set(), problems = {}, inputStates = {};
+  const idleAnswer = () => ({ phase: 'idle', text: '', question: '', canRequest: false });
+  let answer = idleAnswer();
   const buffers = { me: Buffer.alloc(3200), them: Buffer.alloc(3200) }, used = { me: 0, them: 0 }, tokens = new Set();
   const clean = (s) => { for (const token of tokens) s = s.replaceAll(token, '[removed]'); return s.replace(/[\r\n\t]/g, ' ').slice(0, 200); };
-  const state = () => !current ? 'unset' : !connected ? 'disconnected' : paused ? 'paused' : sending ? (room ? 'sendingRoom' : mic ? 'sendingMic' : 'sending') : 'waiting';
+  function state() {
+    if (!current) return 'unset';
+    if (!connected) return 'disconnected';
+    if (paused) return 'paused';
+    if (sending.has('them')) return sending.has('me') ? 'sendingMic' : 'sending';
+    if (sending.has('me')) return 'sendingRoom';
+    return Object.keys(problems).length ? 'captureError' : 'waiting';
+  }
   function refresh() {
     const key = state(), label = LABELS[key];
-    tray.update({ state: key, text: label + (notice ? '. ' + notice : ''), target: current ? current.url : '' });
+    const detail = [notice, ...Object.values(problems)].filter(Boolean).join(' ');
+    tray.update({ state: key, text: label + (detail ? '. ' + detail : ''), target: current ? current.url : '', answer: { ...answer } });
     if (lastState !== key) {
       lastState = key;
       if (config.log) config.log(`${new Date(now()).toISOString()} ${label}`);
     }
   }
   function sendStatus(value) { if (sender) sender.sendStatus(value); }
-  function halt() {
+  function halt(status = { state: 'off' }) {
     const wasRecording = recording;
-    recording = sending = mic = room = false; used.me = used.them = 0; captureState = 'off'; captureGen++;
+    recording = mic = room = false; used.me = used.them = 0; sending.clear(); captureGen++;
+    for (const channel of ['me', 'them']) { delete problems[channel]; delete inputStates[channel]; }
     if (wasRecording) {
       // stop must cancel pending opens too. The Electron adapter destroys their window.
       try { Promise.resolve(capture.stop()).catch(() => {}); } catch { /* the gate is already closed */ }
     }
-    sendStatus({ state: 'off' });
+    sendStatus(status);
   }
-  function failed(gen) {
+  function failed(gen, error) {
     if (gen !== captureGen || !recording) return;
     const message = room ? 'Microphone could not be captured.' : 'Computer audio could not be captured.';
-    halt(); notice = message; refresh();
+    const detail = typeof error?.message === 'string' ? clean(error.message) : '';
+    const hint = detail ? clean(message + ' ' + detail) : message;
+    halt({ state: 'error', hint }); problems.them = hint; refresh();
   }
   function command(name, info = {}) {
     if (!connected || closed) return;
@@ -135,32 +149,51 @@ function createRecorder({ createSender, capture, config, tray, now = Date.now })
       const nextRoom = info?.room === true, nextMic = nextRoom || info?.mic === true;
       if (recording && mic === nextMic && room === nextRoom) return;
       if (recording) halt();
-      mic = nextMic; room = nextRoom; recording = true; paused = false; captureState = 'starting'; notice = '';
+      mic = nextMic; room = nextRoom; recording = true; paused = false; notice = '';
+      for (const ch of ['me', 'them']) { delete problems[ch]; inputStates[ch] = 'starting'; }
       const gen = ++captureGen;
       sendStatus({ state: 'starting' }); refresh();
-      try { Promise.resolve(capture.start({ mic, system: !room })).then((ok) => { if (ok === false) failed(gen); }, () => failed(gen)); }
-      catch { failed(gen); }
+      try { Promise.resolve(capture.start({ mic, system: !room })).then((ok) => { if (ok === false) failed(gen); }, (err) => failed(gen, err)); }
+      catch (err) { failed(gen, err); }
     }
   }
   function connect(value) {
     linkGen++;
     halt();
     if (sender) sender.stop();
-    current = value; tokens.add(value.token); connected = paused = false;
+    current = value; tokens.add(value.token); connected = paused = false; answer = idleAnswer();
     const gen = linkGen;
     // No offline ring: audio authorised by an earlier meeting must never cross a reconnect.
     sender = createSender({ ...value, pc: 'Recorder', keepBlocks: 0,
       onCommand(name, info) { if (gen === linkGen) command(name, info); },
-      onState(value) {
+      onAnswer(value) {
+        if (gen !== linkGen || closed || !connected) return;
+        answer = { phase: value.state, text: value.text, question: value.question || '', canRequest: value.canRequest === true };
+        refresh();
+      },
+      onState(value, detail) {
         if (gen !== linkGen || closed) return;
-        if (value === 'connected') { connected = true; sendStatus({ state: 'off' }); }
-        else { connected = paused = false; halt(); }
+        if (value === 'connected') { connected = true; notice = ''; sendStatus({ state: 'off' }); }
+        else { connected = paused = false; answer = idleAnswer(); if (detail) notice = clean(detail); halt(); }
         refresh();
       }
     });
     refresh(); sender.start();
   }
+  function pair(raw) {
+    if (closed) return false;
+    let value;
+    try { value = validate(raw); config.save(value); }
+    catch (err) { notice = err instanceof ConfigError ? err.message : 'Recorder settings could not be saved. Try pasting them again.'; refresh(); return false; }
+    notice = ''; connect(value); return true;
+  }
   return {
+    pair,
+    connectionNotice(message) { if (!closed) { notice = clean(String(message)); refresh(); } },
+    requestAnswer() {
+      if (!connected || closed || !answer.canRequest) return false;
+      return Boolean(sender?.requestAnswer?.());
+    },
     start() {
       if (started || closed) return;
       started = true;
@@ -178,14 +211,14 @@ function createRecorder({ createSender, capture, config, tray, now = Date.now })
       let value;
       try { value = JSON.parse(text); }
       catch { notice = 'That text is not recorder settings from Understudy. Copy them from Settings and paste again.'; refresh(); return false; }
-      try { value = validate(value); config.save(value); }
-      catch (err) { notice = err instanceof ConfigError ? err.message : 'Recorder settings could not be saved. Try pasting them again.'; refresh(); return false; }
-      notice = ''; connect(value); return true;
+      return pair(value);
     },
     audio(channel, raw) {
       if (!connected || !recording || closed) return;
       if (room ? channel !== 'me' : (channel !== 'them' && (channel !== 'me' || !mic))) return;
       // Room audio uses one accumulator and the diarised stream, never the owner's stream.
+      const source = channel;
+      if (['off', 'lost', 'error'].includes(inputStates[source])) return;
       if (room) channel = 'them';
       const bytes = buffers[channel], gen = captureGen;
       const chunk = raw instanceof ArrayBuffer ? Buffer.from(raw) : ArrayBuffer.isView(raw) ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : null;
@@ -198,42 +231,43 @@ function createRecorder({ createSender, capture, config, tray, now = Date.now })
         const block = new Int16Array(1600);
         for (let i = 0; i < block.length; i++) block[i] = bytes.readInt16LE(i * 2);
         used[channel] = 0;
-        if (sender.push(channel, block) && connected && recording && gen === captureGen && !sending) { sending = true; refresh(); }
+        if (sender.push(channel, block) && connected && recording && gen === captureGen && !sending.has(source)) { sending.add(source); refresh(); }
       }
     },
     status(value) {
       if (!value || closed) return;
       if (!recording || !connected) { sendStatus({ state: 'off' }); return; }
-      const channels = value.channels, source = room ? 'me' : 'them';
-      if (channels && (channels[source] === 'error' || (!room && mic && channels.me === 'error'))) {
-        const hint = typeof value.hint === 'string' ? value.hint : typeof value.message === 'string' ? value.message : undefined;
-        const micOnly = !room && mic && channels.me === 'error' && channels[source] !== 'error';
-        halt();
-        notice = room || micOnly ? 'Microphone could not be captured.' : 'Computer audio could not be captured.';
-        refresh();
-        sendStatus({ state: 'error', ...(hint === undefined ? {} : { hint: clean(hint) }) });
-        return;
+      const { channels } = value;
+      const message = typeof value.hint === 'string' ? value.hint : value.message;
+      const hint = typeof message === 'string' ? clean(message) : '';
+      const sources = room ? ['me'] : mic ? ['them', 'me'] : ['them'];
+      for (const source of sources) {
+        const next = channels ? channels[source] : inputStates[source];
+        if (!STATES.has(next) || (!channels && (!hint || source !== sources[0]))) continue;
+        const channel = room ? 'them' : source;
+        if (channels) {
+          inputStates[source] = next;
+          if (next !== 'on') { sending.delete(source); used[channel] = 0; }
+          if (next === 'lost' || next === 'error') {
+            problems[source] = hint || (source === 'me' ? 'Microphone unavailable.' : 'Computer audio unavailable.');
+          } else delete problems[source];
+          refresh();
+        }
+        sendStatus({ state: next, ...(sources.length > 1 ? { channel } : {}), ...(hint ? { hint } : {}) });
       }
-      if (channels && !Object.hasOwn(channels, source)) return;
-      const next = channels ? channels[source] : captureState;
-      if (!STATES.has(next)) return;
-      const hint = typeof value.hint === 'string' ? value.hint : typeof value.message === 'string' ? value.message : undefined;
-      if (!channels && hint === undefined) return;
-      captureState = next;
-      if (next !== 'on') { sending = false; refresh(); }
-      sendStatus({ state: next, ...(hint === undefined ? {} : { hint: clean(hint) }) });
     },
     stop() {
       if (closed) return;
       closed = true; linkGen++; halt(); connected = paused = false;
       if (sender) sender.stop();
     },
+    captureFailed(error) { failed(captureGen, error); },
     state: () => ({ state: state(), connected, recording })
   };
 }
 
 function run() {
-  const { app, BrowserWindow, ipcMain, desktopCapturer, session, safeStorage, clipboard, Tray, Menu, nativeImage } = require('electron');
+  const { app, BrowserWindow, ipcMain, desktopCapturer, session, safeStorage, clipboard, Tray, Menu, nativeImage, dialog } = require('electron');
   app.setName('Understudy Recorder');
   app.setPath('userData', !app.isPackaged && process.env.UNDERSTUDY_DATA_DIR ? path.resolve(process.env.UNDERSTUDY_DATA_DIR) : path.join(app.getPath('appData'), 'Understudy Recorder'));
   if (!app.requestSingleInstanceLock()) { app.quit(); return; }
@@ -242,47 +276,90 @@ function run() {
   const captureFile = path.join(__dirname, '..', 'renderer', 'capture.html');
   const setupFile = path.join(__dirname, '..', 'renderer', 'recorder-setup.html');
   let win = null, setup = null, icon = null, recorder = null, quitting = false, ready = false, autoStart = false;
-  let display = { state: 'unset', text: LABELS.unset, target: '' }, setupNotice = '';
+  let display = { state: 'unset', text: LABELS.unset, target: '' }, setupNotice = '', trayKey = '';
+  let discovery = null, discoveryRetry;
   const getState = () => ({ state: display.state, label: LABELS[display.state],
-    message: setupNotice || display.text.slice(LABELS[display.state].length + 2), autoStart });
+    message: setupNotice || display.text.slice(LABELS[display.state].length + 2), autoStart,
+    target: display.target, discovering: !!discovery, recording: !!recorder?.state().recording,
+    answer: display.answer || { phase: 'idle', text: '', canRequest: false } });
   function openSetup() {
     if (quitting) return;
     if (setup && !setup.isDestroyed()) {
       if (typeof setup.isMinimized === 'function' && setup.isMinimized() && typeof setup.restore === 'function') setup.restore();
       setup.show(); setup.focus(); return;
     }
-    const mine = setup = new BrowserWindow({ show: false, width: 420, height: 380, useContentSize: true,
-      title: 'Understudy Recorder', resizable: false, autoHideMenuBar: true,
+    const mine = setup = new BrowserWindow({ show: false, width: 420, height: 380, minWidth: 340, minHeight: 265, useContentSize: true,
+      title: 'Understudy Recorder', skipTaskbar: false, autoHideMenuBar: true,
       icon: path.join(__dirname, '..', '..', 'assets', 'icon.png'),
       webPreferences: { preload: path.join(__dirname, '..', 'recorder-preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    mine.setContentProtection(true); // The recorder can show private answers on the PC sharing its screen.
     mine.setMenu(null);
     mine.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     mine.webContents.on('will-navigate', (e) => e.preventDefault());
-    mine.on('close', (e) => { if (!quitting) { e.preventDefault(); mine.hide(); } });
+    mine.on('close', (e) => { if (!quitting) { e.preventDefault(); app.quit(); } });
     mine.on('closed', () => { if (setup === mine) setup = null; });
     mine.loadFile(setupFile).then(() => {
       if (setup === mine && !quitting && !mine.isDestroyed()) { mine.show(); mine.focus(); }
-    }).catch(() => { if (!mine.isDestroyed()) mine.destroy(); });
+    }).catch(() => { if (!quitting && setup === mine) app.quit(); });
   }
   function updateView() {
     const { state, text, target } = display;
-    icon.setImage(images[state]); icon.setToolTip(`${text}${target ? '\n' + target : ''}`);
-    icon.setContextMenu(Menu.buildFromTemplate([
-      { label: text, enabled: false },
-      { label: 'Open', click: openSetup },
-      { label: 'Paste settings from clipboard', click: pasteFromClipboard },
-      { label: 'Start with Windows', type: 'checkbox', checked: autoStart, click: (item) => setAutoStart(item.checked) },
-      { label: 'Quit', click: () => app.quit() }
-    ]));
-    // Only this closed status shape crosses to setup. Never send the config or clipboard text.
+    // An answer may stream many times a second. Keep the native menu open and its text private.
+    const nextKey = JSON.stringify([state, text, target, autoStart]);
+    if (trayKey !== nextKey) {
+      trayKey = nextKey;
+      icon.setImage(images[state]); icon.setToolTip(`${text}${target ? '\n' + target : ''}`);
+      icon.setContextMenu(Menu.buildFromTemplate([
+        { label: text, enabled: false },
+        { label: 'Open', click: openSetup },
+        { label: 'Paste settings from clipboard', click: pasteFromClipboard },
+        { label: 'Start with Windows', type: 'checkbox', checked: autoStart, click: (item) => setAutoStart(item.checked) },
+        { label: 'Quit', click: () => app.quit() }
+      ]));
+    }
     if (setup && !setup.isDestroyed()) setup.webContents.send('recorder:state', getState());
+  }
+  function cancelDiscovery() {
+    clearTimeout(discoveryRetry);
+    const previous = discovery;
+    discovery = null;
+    previous?.abort();
+  }
+  function findMainPc() {
+    if (quitting || discovery || recorder.state().recording) return getState();
+    clearTimeout(discoveryRetry);
+    const attempt = discovery = new AbortController();
+    const current = () => discovery === attempt && !quitting;
+    const onStatus = (message) => { if (current()) { setupNotice = message; updateView(); } };
+    async function choosePeer(peers) {
+      if (!current() || !setup || setup.isDestroyed()) return null;
+      const { response } = await dialog.showMessageBox(setup, { type: 'question', title: 'Understudy Recorder',
+        message: 'Which PC should receive meeting audio from this recorder?',
+        buttons: [...peers.map(p => p.name + ' (' + p.address + ')'), 'Cancel'],
+        defaultId: peers.length, cancelId: peers.length, noLink: true });
+      return current() ? peers[response]?.address || null : null;
+    }
+    onStatus('Looking for your main PC on Tailscale…');
+    const { discoverAndPair } = require('./recorder-pairing');
+    discoverAndPair({ signal: attempt.signal, onStatus, choosePeer }).then(value => {
+      if (!current()) return;
+      setupNotice = '';
+      recorder.pair(value);
+    }).catch(err => {
+      if (!current()) return;
+      onStatus(err.message || 'Pairing failed. Try Find main PC again.');
+      if (err.retryable && recorder.state().state === 'unset') discoveryRetry = setTimeout(findMainPc, 15000);
+    }).finally(() => { if (current()) { discovery = null; updateView(); } });
+    return getState();
   }
   function applyText(text) {
     if (typeof text !== 'string' || text.length > 2000) {
       setupNotice = 'Use settings text of at most 2,000 characters.'; updateView(); return false;
     }
     setupNotice = '';
-    return recorder.paste(text);
+    const result = recorder.paste(text);
+    if (result) { cancelDiscovery(); updateView(); }
+    return result;
   }
   function pasteFromClipboard() {
     try {
@@ -305,9 +382,9 @@ function run() {
         webPreferences: { preload: path.join(__dirname, '..', 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
       mine.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       mine.webContents.on('will-navigate', (e) => e.preventDefault());
-      mine.webContents.on('render-process-gone', () => {
+      mine.webContents.on('render-process-gone', (_event, details) => {
         if (win !== mine) return;
-        capture.stop(); recorder.status({ channels: { [system ? 'them' : 'me']: 'error' }, message: system ? 'Computer audio capture stopped.' : 'Microphone capture stopped.' });
+        recorder.captureFailed(new Error(`The capture process stopped${details?.reason ? ' (' + details.reason + ')' : ''}.`));
       });
       mine.on('closed', () => { if (win === mine) win = null; });
       await mine.loadFile(captureFile);
@@ -325,11 +402,23 @@ function run() {
   };
   app.on('second-instance', () => { if (ready) openSetup(); });
   app.on('window-all-closed', () => {}); // stopping capture must leave the tray and reconnect loop alive
-  app.on('before-quit', () => { quitting = true; if (recorder) recorder.stop(); capture.stop(); if (setup && !setup.isDestroyed()) setup.destroy(); if (icon) icon.destroy(); });
+  app.on('before-quit', () => { quitting = true; cancelDiscovery(); if (recorder) recorder.stop(); capture.stop(); if (setup && !setup.isDestroyed()) setup.destroy(); if (icon) icon.destroy(); });
   return app.whenReady().then(() => {
     const ses = session.defaultSession;
-    ses.setPermissionRequestHandler((wc, permission, cb, details) => cb(['media', 'display-capture'].includes(permission) && ownPage(wc, details?.requestingUrl || wc?.getURL())));
-    ses.setPermissionCheckHandler((wc, permission, origin, details) => ['media', 'display-capture'].includes(permission) && ownPage(wc, details?.requestingUrl || wc?.getURL()));
+    const setupMic = (wc, permission, url) => {
+      try { return permission === 'media' && !!setup && wc === setup.webContents && fileURLToPath(url) === setupFile && !recorder.state().recording; }
+      catch { return false; }
+    };
+    ses.setPermissionRequestHandler((wc, permission, cb, details) => {
+      const url = details?.requestingUrl || wc?.getURL();
+      cb((['media', 'display-capture'].includes(permission) && ownPage(wc, url)) ||
+        (setupMic(wc, permission, url) && details?.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio'));
+    });
+    ses.setPermissionCheckHandler((wc, permission, origin, details) => {
+      const url = details?.requestingUrl || wc?.getURL();
+      return (['media', 'display-capture'].includes(permission) && ownPage(wc, url)) ||
+        (setupMic(wc, permission, url) && details?.mediaType === 'audio');
+    });
     ses.setDisplayMediaRequestHandler((request, callback) => {
       const allowed = () => win && request.frame === win.webContents.mainFrame && ownPage(win.webContents, request.frame.url);
       const deny = () => { try { callback({}); } catch { /* the page may have been stopped */ } };
@@ -339,7 +428,7 @@ function run() {
         callback({ video: sources[0], audio: 'loopback' });
       }).catch(deny);
     });
-    const colours = { unset: [140, 140, 140], disconnected: [220, 65, 65], waiting: [65, 140, 220], sending: [35, 185, 90], sendingMic: [35, 185, 90], sendingRoom: [35, 185, 90], paused: [235, 165, 35] };
+    const colours = { unset: [140, 140, 140], disconnected: [220, 65, 65], waiting: [65, 140, 220], captureError: [220, 65, 65], sending: [35, 185, 90], sendingMic: [35, 185, 90], sendingRoom: [35, 185, 90], paused: [235, 165, 35] };
     images = Object.fromEntries(Object.entries(colours).map(([key, rgb]) => {
       const pixels = Buffer.alloc(16 * 16 * 4);
       for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) if ((x - 7.5) ** 2 + (y - 7.5) ** 2 < 49) {
@@ -353,7 +442,11 @@ function run() {
     if (typeof icon.on === 'function') icon.on('click', openSetup);
     autoStart = !!(process.argv.includes('--recorder') ? app.getLoginItemSettings({ args: ['--recorder'] }) : app.getLoginItemSettings()).openAtLogin;
     recorder = createRecorder({ createSender, capture, config: createConfig({ dir: app.getPath('userData'), safeStorage }),
-      tray: { update(value) { if (display.state !== value.state) setupNotice = ''; display = value; updateView(); } }
+      tray: { update(value) {
+        if (display.state !== value.state) setupNotice = '';
+        if (discovery && recorder.state().recording) cancelDiscovery();
+        display = value; updateView();
+      } }
     });
     ready = true;
     const ownSetup = (e) => {
@@ -369,11 +462,21 @@ function run() {
     handle('recorder:connect', (args) => args.length === 1 && typeof args[0] === 'string' && args[0].length <= 2000,
       (text) => { applyText(text); return getState(); });
     handle('recorder:state', noArgs, getState);
+    handle('recorder:discover', noArgs, findMainPc);
+    handle('recorder:answer', noArgs, () => {
+      if (display.answer?.canRequest) {
+        setupNotice = recorder.requestAnswer() ? '' : 'The answer request did not reach the main PC. Check its connection and try again.';
+        updateView();
+      }
+      return getState();
+    });
+    handle('recorder:quit', noArgs, () => { app.quit(); });
     handle('recorder:autoStart', (args) => args.length === 1 && typeof args[0] === 'boolean', setAutoStart);
     ipcMain.on('audio', (e, channel, bytes) => { if (win && e.sender === win.webContents) recorder.audio(channel, bytes); });
     ipcMain.on('capture:status', (e, value) => { if (win && e.sender === win.webContents) recorder.status(value); });
     recorder.start();
-    if (recorder.state().state === 'unset') openSetup();
+    openSetup();
+    if (recorder.state().state === 'unset' && !getState().message) findMainPc();
   }).catch(() => { app.quit(); });
 }
 

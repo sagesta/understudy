@@ -201,6 +201,7 @@ test('B5: a stream that never answers fails with "No answer in time. Try again."
   const stand = await stalling(() => ({ mode: 'silent' }));
   try {
     const llm = llmFor({ anthropic: stand.url, openai: stand.url, gemini: stand.url });
+    llm.warmLiveProvider(); // measure the request deadline after the startup warm-up
     for (const [provider, model] of [['anthropic', 'claude-haiku-5-5'], ['openai', 'gpt-6-luna'], ['gemini', 'gemini-3.5-flash-lite']]) {
       const t0 = Date.now();
       const e = await rejection(llm.streamChat('live', { override: { provider, model }, system: 's', userText: 'u', firstTokenMs: 250 }));

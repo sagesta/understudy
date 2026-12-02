@@ -120,10 +120,18 @@ let renderState = () => {};
 function linkStatus(ch) {
   if (paused) return null;
   if (sttDown[ch] === 'gaveup' || capture[ch] === 'error') return 'gaveup';
+  if (capture[ch] === 'waiting') return 'waiting';
+  if (capture[ch] === 'starting') return 'starting';
   if (sttDown[ch] === 'trying' || capture[ch] === 'lost') return 'trying';
   return null;
 }
-const lostChannel = () => (linkStatus('them') ? 'them' : linkStatus('me') ? 'me' : null);
+function lostChannel() {
+  for (const state of ['gaveup', 'waiting', 'trying', 'starting']) {
+    if (linkStatus('them') === state) return 'them';
+    if (linkStatus('me') === state) return 'me';
+  }
+  return null;
+}
 
 function setSttDown(ch, value) {
   clearTimeout(sttTimer[ch]);
@@ -144,7 +152,10 @@ function renderConnection() {
   if (!ch) { if (noticeKind === 'conn') showNotice(''); return; }
   const gone = linkStatus(ch) === 'gaveup';
   let content;
-  if (!gone) content = `Lost ${ch === 'them' ? 'the meeting audio' : 'the microphone'}. Reconnecting.`;
+  if (capture[ch] === 'waiting') content = 'Waiting for the recorder on the other PC.';
+  else if (capture[ch] === 'starting') content = 'Opening the audio input.';
+  else if (capture[ch] === 'lost' && capMsg[ch]) content = capMsg[ch];
+  else if (!gone) content = `Lost ${ch === 'them' ? 'the meeting audio' : 'the microphone'}. Reconnecting.`;
   else if (sttKeyMsg[ch] && keyProblem(sttKeyMsg[ch])) content = errorNodes(sttKeyMsg[ch]);
   else if (capture[ch] === 'error' && capMsg[ch]) content = capMsg[ch];
   else content = `Not transcribing ${ch === 'them' ? 'computer audio' : 'the microphone'}. Pause and resume to retry.`;
@@ -200,7 +211,7 @@ function renderTranscript() {
   }
   // If the turn being renamed has scrolled out of the last few, keep it until the edit ends.
   if (editing && !rows.includes(editing.row)) rows.unshift(editing.row);
-  if (!rows.length) rows.push(h('p', { class: 'empty', text: 'Listening. Words appear here as people speak.' }));
+  if (!rows.length) rows.push(h('p', { class: 'empty', text: lostChannel() ? 'Words appear here when audio is available.' : 'Listening. Words appear here as people speak.' }));
   for (const [id, el] of rowEls) if (!rows.includes(el)) rowEls.delete(id);
   syncRows(box, rows);
   if (stick) box.scrollTop = box.scrollHeight;
@@ -333,6 +344,32 @@ function firstLine(text) {
   return String(text || '').split('\n').map((l) => l.replace(/^[-*•]\s+/, '').replace(/\*\*/g, '').trim()).find(Boolean) || '';
 }
 
+function copyAnswerText(body) {
+  const parts = [];
+  for (const block of body.children) {
+    if (block.classList.contains('flag')) break;
+    if (block.tagName === 'UL') {
+      parts.push([...block.children].map((li) => `• ${li.textContent}`).join('\n'));
+      continue;
+    }
+    // A folded card is hidden. Read the same line breaks even when the browser
+    // cannot use its rendered layout to calculate innerText.
+    const text = Array.from(block.childNodes, (node) => node.nodeName === 'BR' ? '\n' : node.textContent).join('');
+    const marker = block.tagName === 'PRE' ? null : /^\s*Supporting notes:\s*$/im.exec(text);
+    if (marker) return [...parts, text.slice(0, marker.index)].join('\n\n').trim();
+    parts.push(text);
+  }
+  return parts.join('\n\n').trim();
+}
+
+document.addEventListener('copy', (e) => {
+  const selection = window.getSelection();
+  const cardsEl = $('cards');
+  if (!e.clipboardData || !selection || selection.isCollapsed || !cardsEl.contains(selection.anchorNode) || !cardsEl.contains(selection.focusNode)) return;
+  e.clipboardData.setData('text/plain', selection.toString());
+  e.preventDefault();
+});
+
 function footer(d) {
   const foot = h('div', { class: 'foot' });
   for (const f of d.files || []) foot.append(h('span', { title: `From your files: ${f}` }, icon('file', 12), h('span', { text: f.split(/[\\/]/).pop() })));
@@ -348,7 +385,7 @@ const selectionIn = (el) => { const s = window.getSelection(); return Boolean(s 
 // the card's buttons stay in place so clicks and selections are not lost.
 function cardSig(entry) {
   const d = entry.data;
-  return [d.status, Boolean(d.text), d.statusText || '', isFolded(entry), d.id === latestId, d.target || '', d.addressee || '', d.error || '', d.note || '', (d.sources || []).length, (d.files || []).length, Boolean(d.check)].join('|');
+  return [d.status, Boolean(d.text), d.statusText || '', d.quote || '', isFolded(entry), d.id === latestId, d.target || '', d.addressee || '', d.error || '', d.note || '', (d.sources || []).length, (d.files || []).length, Boolean(d.check)].join('|');
 }
 
 // Who an automatic answer was for. Cards from a shortcut or a typed question have no target and keep their own label.
@@ -372,7 +409,18 @@ function buildCard(entry) {
   const tools = h('span', { class: 'tools' });
   if (d.status === 'streaming') tools.append(h('button', { title: 'Stop writing', 'aria-label': 'Stop writing', onclick: (e) => { e.stopPropagation(); call('meeting:cancelCard', d.id); } }, icon('stop', 14)));
   else if (d.text) {
-    const copy = h('button', { class: 'copy', title: 'Copy', 'aria-label': 'Copy answer', onclick: (e) => { e.stopPropagation(); call('app:copy', d.text); copy.classList.add('done'); copy.replaceChildren(icon('check', 14)); setTimeout(() => { copy.classList.remove('done'); copy.replaceChildren(icon('copy', 14)); }, 1200); } }, icon('copy', 14));
+    const copy = h('button', { class: 'copy', title: 'Copy just the answer as plain text', 'aria-label': 'Copy answer' }, icon('copy', 14), 'Copy answer');
+    copy.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        const text = copyAnswerText(entry.refs.body);
+        if (!text) return;
+        await call('app:copy', text);
+        copy.classList.add('done');
+        copy.replaceChildren(icon('check', 14), 'Copied');
+        setTimeout(() => { copy.classList.remove('done'); copy.replaceChildren(icon('copy', 14), 'Copy answer'); }, 1200);
+      } catch (err) { transient(err.message, true); }
+    });
     tools.append(copy);
   }
   // An open answer folds away; a folded one can be removed.
@@ -525,7 +573,7 @@ function applyState(s) {
 renderState = function renderStateImpl() {
   const lost = lostChannel();
   document.body.classList.toggle('lost', Boolean(lost));
-  $('state').textContent = paused ? 'Paused' : lost ? (lost === 'them' ? 'Not hearing the meeting' : 'Not hearing you') : document.body.classList.contains('mentioned') ? 'You were mentioned' : 'Listening';
+  $('state').textContent = paused ? 'Paused' : lost && capture[lost] === 'waiting' ? 'Waiting for recorder' : lost && capture[lost] === 'starting' ? 'Starting audio' : lost ? (lost === 'them' ? 'Not hearing the meeting' : 'Not hearing you') : document.body.classList.contains('mentioned') ? 'You were mentioned' : 'Listening';
   $('state').title = paused ? 'Nothing is being recorded or sent.' : '';
 };
 
@@ -547,7 +595,7 @@ async function init() {
   room = Boolean(s.room);
   activeChannels = Array.isArray(s.channels) && s.channels.length ? s.channels : ['me', 'them'];
 
-  modeSeg = segmented([['manual', 'On request', 'Only answer when I ask'], ['mine', 'Mine', 'Only answer questions meant for me'], ['questions', 'Questions', 'Answer questions, except ones put to someone else by name'], ['proactive', 'Suggest', 'Answer questions, and speak up when something matters']], s.autoMode, (v) => { modeSeg.dataset.value = v; call('meeting:set', { autoMode: v }); emptyHint(); });
+  modeSeg = segmented([['manual', 'On request', 'Only answer when I ask'], ['mine', 'Mine', 'Respond when someone calls my name or asks me a question'], ['questions', 'Questions', 'Answer questions, except ones put to someone else by name'], ['proactive', 'Suggest', 'Answer questions, and speak up when something matters']], s.autoMode, (v) => { modeSeg.dataset.value = v; call('meeting:set', { autoMode: v }); emptyHint(); });
   modeSeg.dataset.value = s.autoMode;
   modeSeg.setAttribute('aria-label', 'Mode');
   for (const b of modeSeg.children) b.title = `Mode: ${b.title.charAt(0).toLowerCase()}${b.title.slice(1)}`;
@@ -574,6 +622,7 @@ async function init() {
   cards.clear(); latestId = null; $('cards').replaceChildren();
   for (const c of s.cards || []) addCard(c);
   resetConnection();
+  Object.assign(capMsg, s.captureMessages || {});
   applyState(s);
   emptyHint();
   renderTranscript();
@@ -608,23 +657,24 @@ window.api.on((m) => {
       if (!e) break;
       if (m.delta) e.data.text += m.delta;
       if (m.statusText != null) e.data.statusText = m.statusText;
+      if (m.quote != null) e.data.quote = m.quote;
       queueDraw(m.id); break;
     }
     case 'card-done': { const e = cards.get(m.id); if (e) { e.data = { ...e.data, ...m }; buildCard(e); } break; }
     case 'card-remove': {
       const e = cards.get(m.id);
       // A newer question replaced an answer that was still being written: keep what there was, folded.
-      if (e && e.data.text && e.data.status !== 'done') {
+      if (e && e.data.action !== 'say' && e.data.text && e.data.status !== 'done') {
         e.data.status = 'cancelled'; e.data.note = 'Replaced by a newer question.'; e.open = null; buildCard(e);
-        setTimeout(() => removeCard(m.id), 20000);
+        setTimeout(() => { if (cards.get(m.id) === e) removeCard(m.id); }, 20000);
       } else removeCard(m.id);
       break;
     }
     case 'levels': setMeter('m-me', room ? Math.max(m.levels.me || 0, m.levels.them || 0) : m.levels.me, meterState('me')); setMeter('m-them', m.levels.them, meterState('them')); break;
     case 'capture':
       capture = m.status;
-      for (const ch of ['me', 'them']) if (capture[ch] === 'error' && m.message) capMsg[ch] = m.message;
-      renderConnection(); break;
+      for (const ch of ['me', 'them']) capMsg[ch] = m.messages ? m.messages[ch] || '' : (['lost', 'error'].includes(capture[ch]) ? m.message || capMsg[ch] : '');
+      renderConnection(); if (!turns.length) renderTranscript(); break;
     case 'stt-state': {
       const ch = m.channel === 'me' ? 'me' : 'them';
       if (m.state === 'reconnecting') { if (!sttDown[ch]) setSttDown(ch, 'trying'); }

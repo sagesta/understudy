@@ -155,6 +155,8 @@ test('five failed hellos lock new connections until the lock period ends', async
   }
   const refused = client(t, url);
   await until(() => refused.closed);
+  assert.equal(refused.code, 4008);
+  assert.equal(refused.code, 4008);
   assert.deepEqual(refused.messages, []);
   assert.equal(link.stats().badHellos, 5); assert.deepEqual(audio, []);
   await sleep(lockMs + 10);
@@ -452,6 +454,38 @@ test('close is idempotent, frees the port and handles a close during bind', asyn
   const rebound = createListener({ token: TOKEN, host: '127.0.0.1', port: allocated.port });
   t.after(() => rebound.close());
   await rebound.listen();
+});
+
+test('one authenticated recorder can request and receive the bounded live answer, including a long Unicode answer', async t => {
+  const answers = [], statuses = [];
+  let requests = 0;
+  const { link, url } = await listener(t, { onAnswerRequest: () => requests++, onStatus: s => statuses.push(s) });
+  const recorder = sender(t, url, { onAnswer: a => answers.push(a) });
+  const display = { state: 'ready', text: '明'.repeat(35000), question: 'What is next?', canRequest: true };
+  assert.equal(recorder.requestAnswer(), false);
+  assert.equal(link.sendAnswer(display), false);
+  recorder.start();
+  await until(() => recorder.requestAnswer());
+  recorder.requestAnswer();
+  await until(() => requests === 1);
+  assert.equal(link.sendAnswer({ state: 'ready', text: '', canRequest: 'yes' }), false);
+  assert.equal(link.sendAnswer({ ...display, private: 'unused' }), true);
+  await until(() => answers.length === 1);
+  assert.deepEqual(answers[0], { ...display, text: display.text.slice(0, 32000) });
+  assert.equal(recorder.sendStatus({ channel: 'invalid', state: 'failed' }), false);
+  assert.equal(recorder.sendStatus({ channel: 'me', state: 'failed', hint: 'Microphone unavailable' }), true);
+  await until(() => statuses.length);
+  assert.equal(statuses[0].channel, 'me');
+  recorder.stop();
+  assert.equal(recorder.requestAnswer(), false);
+});
+
+test('authentication rejection reaches the recorder as a diagnostic', async t => {
+  const details = [];
+  const { url } = await listener(t);
+  const recorder = sender(t, url, { token: 'different-test-token', onState: (s, detail) => { if (s === 'disconnected') details.push(detail); } });
+  recorder.start(); await until(() => details.length);
+  assert.match(details[0], /rejected authentication/);
 });
 
 test('stop during connection and reconnect cancels future activity', async (t) => {

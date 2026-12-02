@@ -66,7 +66,7 @@ async function mockLlm(reply) {
 
 // A Deepgram-shaped live endpoint. After `silenceMs` without audio it emits
 // the next scripted line as an interim result, a final result and speech_final.
-async function mockDeepgram(lines, { silenceMs = 120, speaker = 0 } = {}) {
+async function mockDeepgram(lines, { silenceMs = 120, speaker = 0, acknowledgeSilence = false } = {}) {
   const server = http.createServer();
   const wss = new WebSocketServer({ server });
   const stats = { connections: 0, bytes: 0, keepAlives: 0, urls: [], auth: [] };
@@ -74,8 +74,8 @@ async function mockDeepgram(lines, { silenceMs = 120, speaker = 0 } = {}) {
   wss.on('connection', (ws, req) => {
     stats.connections++; stats.urls.push(req.url); stats.auth.push(req.headers.authorization);
     let timer = null;
-    let got = 0;
-    const result = (transcript, isFinal, speechFinal) => ws.send(JSON.stringify({ type: 'Results', is_final: isFinal, speech_final: speechFinal, channel: { alternatives: [{ transcript, words: transcript.split(' ').map((w) => ({ word: w, speaker })) }] } }));
+    let got = 0, through = 0, start = 0;
+    const result = (transcript, isFinal, speechFinal) => ws.send(JSON.stringify({ type: 'Results', start, duration: through - start, is_final: isFinal, speech_final: speechFinal, channel: { alternatives: [{ transcript, words: transcript.split(' ').map((w) => ({ word: w, speaker })) }] } }));
     ws.on('message', (data, isBinary) => {
       if (!isBinary) {
         const m = JSON.parse(data.toString());
@@ -83,15 +83,20 @@ async function mockDeepgram(lines, { silenceMs = 120, speaker = 0 } = {}) {
         if (m.type === 'CloseStream') ws.close();
         return;
       }
-      stats.bytes += data.length; got += data.length;
+      stats.bytes += data.length; got += data.length; through += data.length / 32000;
       clearTimeout(timer);
       timer = setTimeout(() => {
-        if (got < 6400 || next >= lines.length) return; // need at least 200 ms of audio
+        if (got < 6400) return; // need at least 200 ms of audio
+        if (next >= lines.length) {
+          if (acknowledgeSilence) { got = 0; result('', true, true); start = through; }
+          return;
+        }
         got = 0;
         const line = lines[next++];
         const half = line.split(' ').slice(0, Math.ceil(line.split(' ').length / 2)).join(' ');
         result(half, false, false);
         result(line, true, true);
+        start = through;
       }, silenceMs);
     });
     ws.on('close', () => clearTimeout(timer));

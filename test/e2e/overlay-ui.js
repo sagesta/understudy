@@ -28,12 +28,68 @@ const long = (n) => Array.from({ length: n }, (_, i) => `Sentence number ${i + 1
         on: (fn) => { handlers.push(fn); return () => {}; },
         sendAudio() {}, captureStatus() {},
       };
+      window.__newMeeting = (card) => { st.meta.startMs++; st.cards = [card]; handlers.forEach((fn) => fn({ type: 'state', ...st })); };
       window.__emit = (m) => handlers.forEach((fn) => fn(m));
     }, state);
     await page.goto(file);
     await page.waitForSelector('#actions button');
     return page;
   };
+
+  // The old answer's dismissal must not remove a card with the same ID in a later meeting.
+  {
+    const page = await open(460, 480);
+    await page.clock.install();
+    await page.evaluate(() => {
+      window.__emit({ type: 'card', id: 1, action: 'answer', label: 'Answer', status: 'streaming', text: 'First meeting.' });
+      window.__emit({ type: 'card-remove', id: 1 });
+      window.__newMeeting({ id: 1, action: 'answer', label: 'Answer', status: 'done', text: 'Second meeting.' });
+    });
+    await page.getByText('Second meeting.', { exact: true }).last().waitFor();
+    await page.clock.fastForward(21000);
+    if (!await page.locator('.card').count()) throw new Error('A timer from the earlier meeting removed the new answer.');
+    await page.close();
+  }
+
+  // The button copies only the answer. A normal copy of selected text sends plain text to Word too.
+  {
+    const page = await open(380, 420);
+    const examples = [
+      ['say', 'I would **keep it**.\nIt is ready.\nSupporting notes:\n- First reason.\nVerify: Confirm the date.', 'I would keep it.\nIt is ready.'],
+      ['answer', 'I recommend two steps.\n\n- Drain traffic.\n- Restart.', 'I recommend two steps.\n\n• Drain traffic.\n• Restart.'],
+      ['take', 'I would wait.\nAssuming: The date can move.', 'I would wait.'],
+      ['ask', 'Use these commands:\n```sh\necho ok\n# Supporting notes:\n```\nSupporting notes:\n- An explanation.', 'Use these commands:\n\necho ok\n# Supporting notes:'],
+      ['catchup', '- We agreed the date.\n- The owner will confirm.', '• We agreed the date.\n• The owner will confirm.'],
+      ['followup', '- Who will sign?\n- When is it due?', '• Who will sign?\n• When is it due?'],
+    ];
+    for (const [i, [action, text, expected]] of examples.entries()) {
+      await page.evaluate((card) => window.__emit(card), { type: 'card', id: 90 + i, action, label: 'Answer', text, status: 'done', quote: 'Question?', note: 'Source note' });
+      await page.locator('.card.latest .copy').click();
+      const copied = await page.evaluate(() => window.__calls.filter(([channel]) => channel === 'app:copy').at(-1)[1]);
+      if (copied !== expected) throw new Error(`Wrong copy for ${action}: ${JSON.stringify(copied)}`);
+    }
+    // Cards are newest first, so locate the original multi-line answer explicitly.
+    const original = page.locator('.card').filter({ hasText: 'First reason.' });
+    const fold = original.getByRole('button', { name: 'Fold', exact: true });
+    if (await fold.count()) await fold.click();
+    await original.locator('.copy').click();
+    const originalCopy = await page.evaluate(() => window.__calls.filter(([channel]) => channel === 'app:copy').at(-1)[1]);
+    if (originalCopy !== examples[0][2]) throw new Error('Folded answer lost its line breaks or included supporting notes.');
+    const selected = await page.evaluate(() => {
+      const node = document.querySelector('.card.latest .body li');
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const sel = window.getSelection();
+      sel.removeAllRanges(); sel.addRange(range);
+      const data = new DataTransfer();
+      const event = new ClipboardEvent('copy', { bubbles: true, cancelable: true, clipboardData: data });
+      node.dispatchEvent(event);
+      return [event.defaultPrevented, ...data.types, data.getData('text/plain')];
+    });
+    if (JSON.stringify(selected) !== JSON.stringify([true, 'text/plain', 'Who will sign?'])) throw new Error(`Wrong selected clipboard formats or text: ${JSON.stringify(selected)}`);
+    results.answerCopy = true;
+    await page.close();
+  }
 
   // 1. Stop works while text streams quickly
   {
@@ -151,6 +207,12 @@ const long = (n) => Array.from({ length: n }, (_, i) => `Sentence number ${i + 1
     const page = await open(380, 420);
     const text = (sel) => page.evaluate((q) => { const e = document.querySelector(q); return e && !e.hidden ? e.textContent : ''; }, sel);
     const emit = (m) => page.evaluate((x) => window.__emit(x), m);
+    await emit({ type: 'capture', status: { me: 'off', them: 'waiting' } });
+    if (await text('#state') !== 'Waiting for recorder') throw new Error('An absent recorder appeared to be listening.');
+    await emit({ type: 'capture', status: { me: 'error', them: 'on' }, messages: { me: 'USB microphone denied.' } });
+    if (await text('#notice') !== 'USB microphone denied.') throw new Error('The recorder microphone error was lost.');
+    await emit({ type: 'capture', status: { me: 'on', them: 'on' }, messages: {} });
+    if (await text('#state') !== 'Listening') throw new Error('Recovered recorder stayed unavailable.');
     await emit({ type: 'stt-state', channel: 'them', state: 'reconnecting' });
     const reconnecting = { header: await text('#state'), notice: await text('#notice'), dotAmber: await page.evaluate(() => document.body.classList.contains('lost')) };
     await emit({ type: 'stt-state', channel: 'them', state: 'listening' });

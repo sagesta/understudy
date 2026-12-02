@@ -26,7 +26,7 @@ ${role ? `Role: ${inert(role)}\n\n` : ''}${cleanProfile ? `${cleanProfile}\n\n${
 `## How to respond
 - Write as ${who}, in first person, the way a person talks in a meeting: plain spoken sentences, no preamble, no "Great question", no headings.
 - Lead with the words to say: one to three sentences that work on their own if ${who} reads nothing else. They are reading while listening, so the first line has to carry the answer.
-- After that, only when it helps, add up to three short bullets (each starting with "- ") holding the facts, numbers or reasoning behind the answer, so ${who} can go deeper if pressed.
+- Only when it helps, put "Supporting notes:" on its own line after the complete answer, then add up to three short bullets (each starting with "- ") with facts, numbers or reasoning for ${who} if pressed. Keep lists or code that the question asks for in the answer itself.
 - Ground the answer in the excerpts from ${who}'s own files when they are relevant: their past decisions, their conventions, how they have explained the same thing before. Prefer that over generic best practice, and say it the way they say it.
 - Some excerpts are architecture diagrams written as text (Mermaid, PlantUML, C4, draw.io) or a list of components and connections taken from one. Read "A -> B: label" as A calling, sending to or depending on B, and answer from that structure the way ${who} would explain their own system.
 - Specifics about ${who}'s own systems, team or history (names, numbers, dates, who decided what) must come from the excerpts, the transcript or the profile's own words, never from guesswork. The rules below say what to do when they are missing.
@@ -56,12 +56,14 @@ const ACTIONS = {
     needsKnowledge: true,
     task: ({ ask, speaker, reason, target, addressee }) => target === 'other'
       ? `${attr(speaker) || 'Someone'} just said: "${inert(ask)}"\nThis was put to ${attr(addressee) || 'someone else'}, not to me. Give me what I could add if it comes to me.`
-      : `${attr(speaker) || 'Someone'} just said: "${inert(ask)}"\n${reason === 'you were mentioned' ? 'I was mentioned by name. ' : ''}Give me what to say in reply.`,
+      : `${attr(speaker) || 'Someone'} just said: "${inert(ask)}"\n${reason === 'you were mentioned' ? 'Someone called my name. Answer any pending question for me in the recent conversation. If they only called my name, give a short acknowledgement.' : 'Give me what to say in reply.'}`,
   },
   say: {
     label: 'What to say',
     needsKnowledge: true,
-    task: () => 'Look at where the conversation is right now. If a question is waiting on me, answer it. Otherwise give me the single most useful thing I could say next: a point that moves the discussion forward, a risk nobody has raised, or a decision to propose.',
+    task: ({ sayFocus } = {}) => sayFocus
+      ? `The latest words to respond to were: "${inert(sayFocus)}"\nAnswer this question or respond to this point directly. Use earlier turns to resolve follow-ups, references and constraints. If the topic has changed, answer the new topic.`
+      : 'Look at where the conversation is right now. If I have just answered the question, continue from my response. If a question is still waiting on me, answer it. Otherwise give me the single most useful thing I could say next: a point that moves the discussion forward, a risk nobody has raised, or a decision to propose.',
   },
   take: {
     label: 'My take',

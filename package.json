@@ -7,7 +7,10 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test --test-force-exit --test-timeout=120000 \"test/*.test.js\"",
+    "test:e2e": "node test/e2e/overlay-ui.js && node test/e2e/recorder-ui.js && node test/e2e/recorder-link.js && node test/e2e/run.js test/fixtures/question.wav",
     "mcp": "node src/mcp/server.js",
+    "predist": "npm run test:e2e",
+    "predist:recorder": "npm run test:e2e",
     "dist": "electron-builder --win",
     "dist:recorder": "electron-builder --win --config electron-builder.recorder.json"
   },
@@ -39,7 +42,8 @@
   },
   "devDependencies": {
     "electron": "^45.3.2",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "^26.18.0",
+    "playwright": "1.65.1"
   },
   "engines": {
     "node": ">=22.12"

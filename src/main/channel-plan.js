@@ -1,6 +1,8 @@
 'use strict';
 
 function channelPlan(s) {
+  if (s.remote?.enabled && !s.remote.host) return { remote: true, channels: [], localCapture: [],
+    error: 'Waiting for the recorder connection. Sign in to Tailscale on this PC or select its address in Settings > Other PC.' };
   const remote = s.remote?.enabled === true && Boolean(s.remote.host);
   // The recorder's room microphone is the only source, regardless of this PC's switches.
   const roomRemote = remote && s.remote.listen === 'room';
