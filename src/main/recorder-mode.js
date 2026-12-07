@@ -267,7 +267,7 @@ function createRecorder({ createSender, capture, config, tray, now = Date.now })
 }
 
 function run() {
-  const { app, BrowserWindow, ipcMain, desktopCapturer, session, safeStorage, clipboard, Tray, Menu, nativeImage, dialog } = require('electron');
+  const { app, BrowserWindow, screen, ipcMain, desktopCapturer, session, safeStorage, clipboard, Tray, Menu, nativeImage, dialog } = require('electron');
   app.setName('Understudy Recorder');
   app.setPath('userData', !app.isPackaged && process.env.UNDERSTUDY_DATA_DIR ? path.resolve(process.env.UNDERSTUDY_DATA_DIR) : path.join(app.getPath('appData'), 'Understudy Recorder'));
   if (!app.requestSingleInstanceLock()) { app.quit(); return; }
@@ -278,29 +278,86 @@ function run() {
   let win = null, setup = null, icon = null, recorder = null, quitting = false, ready = false, autoStart = false;
   let display = { state: 'unset', text: LABELS.unset, target: '' }, setupNotice = '', trayKey = '';
   let discovery = null, discoveryRetry;
+  let failedSetup = null, lastWindowRecovery = -Infinity;
   const getState = () => ({ state: display.state, label: LABELS[display.state],
     message: setupNotice || display.text.slice(LABELS[display.state].length + 2), autoStart,
     target: display.target, discovering: !!discovery, recording: !!recorder?.state().recording,
     answer: display.answer || { phase: 'idle', text: '', canRequest: false } });
-  function openSetup() {
+  function positionSetup(mine, followPointer) {
+    if (mine.isMinimized()) return;
+    const bounds = mine.getBounds();
+    const target = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+    const areas = followPointer ? [target] : screen.getAllDisplays().map(d => d.workArea);
+    // A sliver at the edge of a disconnected display is not enough to grab the title bar.
+    const reachable = areas.some(a => bounds.y >= a.y - 8 && bounds.y + 32 <= a.y + a.height &&
+      Math.min(bounds.x + bounds.width, a.x + a.width) - Math.max(bounds.x, a.x) >= Math.min(100, bounds.width));
+    if (reachable) return;
+    const maximized = mine.isMaximized();
+    const normal = maximized ? mine.getNormalBounds() : bounds;
+    if (maximized) mine.unmaximize();
+    const width = Math.min(normal.width, target.width), height = Math.min(normal.height, target.height);
+    mine.setBounds({ x: target.x + Math.floor((target.width - width) / 2),
+      y: target.y + Math.floor((target.height - height) / 2), width, height });
+    if (maximized) mine.maximize();
+  }
+  function showSetup(mine, recovery) {
+    if (mine.isMinimized()) mine.restore();
+    positionSetup(mine, !recovery);
+    if (recovery && !recovery.focused) { mine.showInactive(); return; }
+    mine.show(); mine.moveTop(); mine.focus();
+  }
+  function setupFailed(mine, reason) {
+    if (quitting || setup !== mine || failedSetup === mine) return;
+    failedSetup = mine;
+    if (mine.isMinimized()) return;
+    // Recreate only the controls. The independent audio window may still be recording.
+    if (Date.now() - lastWindowRecovery >= 30000) {
+      lastWindowRecovery = Date.now();
+      setImmediate(() => { if (!quitting && setup === mine && failedSetup === mine) openSetupWindow(true); });
+    } else {
+      dialog.showMessageBox({ type: 'error', title: 'Understudy Recorder', message: 'The recorder window could not be displayed.',
+        detail: reason + '. Choose Open in the recorder tray menu, or open Understudy Recorder again from Start.', buttons: ['OK'] }).catch(() => {});
+    }
+  }
+  function openSetup() { openSetupWindow(false); }
+  function openSetupWindow(automaticRecovery) {
     if (quitting) return;
+    let recovery;
+    if (setup && failedSetup === setup) {
+      const old = setup;
+      if (automaticRecovery && !old.isDestroyed()) {
+        if (old.isMinimized()) return;
+        // Replacing a background window must not interrupt typing in the meeting.
+        recovery = { focused: old.isFocused(), bounds: old.getNormalBounds() };
+      }
+      setup = failedSetup = null;
+      if (!old.isDestroyed()) old.destroy();
+    }
     if (setup && !setup.isDestroyed()) {
-      if (typeof setup.isMinimized === 'function' && setup.isMinimized() && typeof setup.restore === 'function') setup.restore();
-      setup.show(); setup.focus(); return;
+      showSetup(setup); return;
     }
     const mine = setup = new BrowserWindow({ show: false, width: 420, height: 380, minWidth: 340, minHeight: 265, useContentSize: true,
       title: 'Understudy Recorder', skipTaskbar: false, autoHideMenuBar: true,
       icon: path.join(__dirname, '..', '..', 'assets', 'icon.png'),
       webPreferences: { preload: path.join(__dirname, '..', 'recorder-preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
-    mine.setContentProtection(true); // The recorder can show private answers on the PC sharing its screen.
+    mine.setContentProtection(false); // The Recorder controls and answers must be visible during remote support.
     mine.setMenu(null);
     mine.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     mine.webContents.on('will-navigate', (e) => e.preventDefault());
+    mine.webContents.on('render-process-gone', (_event, details) => setupFailed(mine, 'Window process stopped (' + details.reason + ')'));
+    const recoverPosition = () => {
+      if (quitting || setup !== mine) return;
+      if (failedSetup === mine) {
+        setImmediate(() => { if (!quitting && setup === mine && failedSetup === mine) openSetup(); });
+      } else positionSetup(mine, false);
+    };
+    mine.on('restore', recoverPosition);
+    mine.on('focus', () => { if (!quitting && setup === mine && failedSetup !== mine) positionSetup(mine, false); });
     mine.on('close', (e) => { if (!quitting) { e.preventDefault(); app.quit(); } });
     mine.on('closed', () => { if (setup === mine) setup = null; });
-    mine.loadFile(setupFile).then(() => {
-      if (setup === mine && !quitting && !mine.isDestroyed()) { mine.show(); mine.focus(); }
-    }).catch(() => { if (!quitting && setup === mine) app.quit(); });
+    if (recovery) mine.setBounds(recovery.bounds);
+    mine.loadFile(setupFile).catch(() => setupFailed(mine, 'The controls did not load'));
+    showSetup(mine, recovery);
   }
   function updateView() {
     const { state, text, target } = display;
@@ -378,7 +435,7 @@ function run() {
   let images;
   const capture = {
     async start({ mic, system }) {
-      const mine = win = new BrowserWindow({ show: false, width: 300, height: 200,
+      const mine = win = new BrowserWindow({ show: false, skipTaskbar: true, width: 300, height: 200,
         webPreferences: { preload: path.join(__dirname, '..', 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
       mine.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       mine.webContents.on('will-navigate', (e) => e.preventDefault());
@@ -404,6 +461,9 @@ function run() {
   app.on('window-all-closed', () => {}); // stopping capture must leave the tray and reconnect loop alive
   app.on('before-quit', () => { quitting = true; cancelDiscovery(); if (recorder) recorder.stop(); capture.stop(); if (setup && !setup.isDestroyed()) setup.destroy(); if (icon) icon.destroy(); });
   return app.whenReady().then(() => {
+    const checkScreen = () => { if (!quitting && setup && !setup.isDestroyed()) positionSetup(setup, false); };
+    screen.on('display-removed', checkScreen);
+    screen.on('display-metrics-changed', checkScreen);
     const ses = session.defaultSession;
     const setupMic = (wc, permission, url) => {
       try { return permission === 'media' && !!setup && wc === setup.webContents && fileURLToPath(url) === setupFile && !recorder.state().recording; }

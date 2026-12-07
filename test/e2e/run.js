@@ -52,7 +52,7 @@ function withTrailingSilence(file, dir, seconds = 3) {
     if (Array.isArray(content) && content.some(block => block.text?.includes('The latest words to respond to were: "' + nextQuestion + '"'))) return nextAnswer;
     return { text: 'Static secrets rotate every 30 days through the pipeline, and database credentials are dynamic from Vault.\n\n- Vault issues them with a **24 hour TTL**, so there is nothing long-lived to leak.\n- Rotation runs as a pipeline stage, not by hand.\n\nVerify: the exact rotation day for the payments service.', delayMs: 150 };
   });
-  const dg = await mockDeepgram(speech, { acknowledgeSilence: true });
+  const dg = await mockDeepgram(speech, { repeatLastUtterance: true });
   fs.mkdirSync(path.join(data, 'ud'));
   fs.writeFileSync(path.join(data, 'ud', 'settings.json'), JSON.stringify({
     me: { name: 'Ade', role: 'DevSecOps engineer' },
@@ -153,7 +153,19 @@ function withTrailingSilence(file, dir, seconds = 3) {
   result.steps.autoCardQuote = await overlay.textContent('.card.done .quote');
   await overlay.getByRole('radio', { name: 'On request', exact: true }).click();
   await overlay.click('#actions button[data-action=say]');
-  await overlay.waitForSelector('.card.latest.done .label:text-is("What to say")', { timeout: 12000 });
+  async function waitForManualCard(locator) {
+    try { await locator.waitFor({ timeout: 12000 }); }
+    catch (err) {
+      const details = await overlay.evaluate(() => {
+        const card = document.querySelector('.card.latest');
+        return { cardClass: card?.className, cardText: card?.textContent?.trim().slice(0, 600),
+          transcript: document.querySelector('#tr-lines')?.textContent?.trim().slice(-300),
+          notice: document.querySelector('#notice')?.textContent?.trim() };
+      }).catch(() => ({}));
+      throw new Error(`Manual answer wait failed: ${err.message}\n${JSON.stringify(details)}`, { cause: err });
+    }
+  }
+  await waitForManualCard(overlay.locator('.card.latest.done .label:text-is("What to say")'));
   result.steps.card = await overlay.textContent('.card.latest .body');
   result.steps.manualQuote = await overlay.textContent('.card.latest .quote', { timeout: 3000 });
   if (result.steps.manualQuote !== firstQuestion) throw new Error('The first manual answer quoted the wrong question.');
@@ -162,7 +174,7 @@ function withTrailingSilence(file, dir, seconds = 3) {
   speech.push(nextQuestion);
   await overlay.locator('#tr-lines .turn').filter({ hasText: nextQuestion }).first().waitFor({ timeout: 20000 });
   await overlay.click('#actions button[data-action=say]');
-  await overlay.locator('.card.latest.done .quote').filter({ hasText: nextQuestion }).waitFor({ timeout: 12000 });
+  await waitForManualCard(overlay.locator('.card.latest.done .quote').filter({ hasText: nextQuestion }));
   result.steps.followupAnswer = await overlay.textContent('.card.latest .body');
   if (!result.steps.followupAnswer.includes(nextAnswer)) throw new Error('The second click reused the answer to the previous question.');
   await overlay.fill('#ask', 'what is the TTL on database credentials?');
@@ -199,7 +211,7 @@ function withTrailingSilence(file, dir, seconds = 3) {
   await main.screenshot({ path: path.join(outDir, '6-meeting.png') });
   await main.click('.toolbar .seg button:has-text("Answer review")');
   const reviewed = main.locator('.review-entry').filter({ hasText: nextAnswer });
-  await reviewed.getByText(nextQuestion, { exact: true }).waitFor();
+  await reviewed.getByRole('heading', { level: 2, name: nextQuestion, exact: true }).waitFor();
   await reviewed.getByText(reviewReason, { exact: true }).waitFor();
   await reviewed.getByText('What the room said next', { exact: true }).click();
   await reviewed.getByText(roomFollowup, { exact: true }).waitFor();

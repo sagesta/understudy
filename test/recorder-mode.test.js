@@ -412,7 +412,7 @@ test('package file rules include recorder, capture, preload and the existing ws 
 function electronFixture(t, { packaged = false, locked = true, noTray = false, value = null, autoStart = false, argv = [],
   discover = () => new Promise(() => {}) } = {}) {
   const dir = temp(t), envDir = path.join(dir, 'override'), events = [], paths = {}, windows = [], icons = [], senders = [], ipcMain = new EventEmitter();
-  const handlers = new Map(), replies = [], messages = [], loginCalls = [], loginReads = [];
+  const handlers = new Map(), replies = [], messages = [], loginCalls = [], loginReads = [], dialogs = [];
   ipcMain.handle = (channel, fn) => { assert.equal(handlers.has(channel), false); handlers.set(channel, fn); };
   const app = new EventEmitter();
   app.getLoginItemSettings = (...args) => { loginReads.push(args); return { openAtLogin: autoStart }; };
@@ -434,14 +434,29 @@ function electronFixture(t, { packaged = false, locked = true, noTray = false, v
   const ses = { setPermissionRequestHandler: (fn) => { permissions.request = fn; },
     setPermissionCheckHandler: (fn) => { permissions.check = fn; }, setDisplayMediaRequestHandler: (fn) => { permissions.display = fn; } };
   const clipboard = { text: '', readText() { return this.text; }, clear() { this.text = ''; } };
+  const primary = { id: 1, workArea: { x: 0, y: 25, width: 1920, height: 1015 } };
+  const secondary = { id: 2, workArea: { x: -1500, y: -250, width: 1500, height: 900 } };
+  const screen = Object.assign(new EventEmitter(), {
+    displays: [primary, secondary], cursor: { x: -600, y: 50 },
+    getAllDisplays() { return this.displays; },
+    getCursorScreenPoint() { return this.cursor; },
+    getDisplayNearestPoint({ x, y }) {
+      return this.displays.find(({ workArea: a }) => x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height) || primary;
+    },
+    getPrimaryDisplay() { return primary; }
+  });
   class BrowserWindow extends EventEmitter {
     constructor(options) {
       super(); this.options = options; this.dead = false; this.webContents = new EventEmitter();
+      this.bounds = { x: options.x ?? 100, y: options.y ?? 100, width: options.width, height: options.height };
+      this.visible = options.show !== false;
+      this.protected = false;
       const wc = this.webContents;
       wc.setWindowOpenHandler = (fn) => { this.openHandler = fn; };
       wc.mainFrame = {};
       wc.send = (channel, value) => messages.push([channel, value]);
       wc.getURL = () => wc.mainFrame.url;
+      wc.isCrashed = () => this.crashed === true;
       wc.executeJavaScript = async (script, gesture) => { this.script = script; this.gesture = gesture; return true; };
       windows.push(this);
     }
@@ -451,12 +466,26 @@ function electronFixture(t, { packaged = false, locked = true, noTray = false, v
       return new Promise((resolve, reject) => { this.loaded = resolve; this.failed = reject; });
     }
     isDestroyed() { return this.dead; }
+    isVisible() { return this.visible; }
+    getBounds() { return { ...(this.maximisedArea || this.bounds) }; }
+    getNormalBounds() { return { ...this.bounds }; }
+    setBounds(bounds) { this.bounds = { ...this.bounds, ...bounds }; }
+    isMaximized() { return Boolean(this.maximisedArea); }
+    maximize() {
+      const { x, y, width, height } = this.bounds;
+      this.maximisedArea = screen.getDisplayNearestPoint({ x: x + width / 2, y: y + height / 2 }).workArea;
+    }
+    unmaximize() { this.maximisedArea = null; }
+    moveTop() { this.movedToTop = true; }
+    crash() { this.crashed = true; this.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 }); }
     setMenu(menu) { this.menu = menu; }
     setContentProtection(enabled) { this.protected = enabled; }
-    show() { this.protectionAtShow = this.protected; this.visible = true; }
+    show() { this.protectionAtShow = this.protected; this.visible = true; this.focused = true; }
+    showInactive() { this.protectionAtShow = this.protected; this.visible = true; }
     hide() { this.visible = false; }
     isMinimized() { return this.minimised === true; }
-    restore() { this.protectionAtRestore = this.protected; this.minimised = false; this.visible = true; }
+    restore() { this.protectionAtRestore = this.protected; this.minimised = false; this.visible = true; this.emit('restore'); }
+    isFocused() { return this.focused === true; }
     focus() { this.focused = true; }
     close() { let prevented = false; this.emit('close', { preventDefault() { prevented = true; } }); if (!prevented) this.destroy(); }
     destroy() { this.dead = true; this.emit('closed'); }
@@ -468,7 +497,8 @@ function electronFixture(t, { packaged = false, locked = true, noTray = false, v
     setContextMenu(menu) { this.menu = menu; }
     destroy() { this.dead = true; }
   }
-  const electron = { app, BrowserWindow, ipcMain, session: { defaultSession: ses }, safeStorage, clipboard, Tray,
+  const electron = { app, BrowserWindow, ipcMain, session: { defaultSession: ses }, safeStorage, clipboard, Tray, screen,
+    dialog: { async showMessageBox(...args) { dialogs.push(args.at(-1)); return { response: 0 }; } },
     Menu: { buildFromTemplate: (menu) => menu }, nativeImage: { createFromBitmap: (bytes, size) => ({ bytes, size }) },
     desktopCapturer: { getSources: async () => [{ id: 'screen:0' }] } };
   const module = { exports: {} };
@@ -484,11 +514,11 @@ function electronFixture(t, { packaged = false, locked = true, noTray = false, v
     assert.ok(['node:fs', 'node:path', 'node:net', 'node:url'].includes(name)); return require(name);
   };
   // This runs only our JavaScript with an Electron stand-in. No Electron process is launched.
-  const wrapper = vm.runInNewContext(`(function(require, module, __dirname, process, Buffer) { ${read('src/main/recorder-mode.js')}\n})`, { AbortController, setTimeout, clearTimeout });
+  const wrapper = vm.runInNewContext(`(function(require, module, __dirname, process, Buffer) { ${read('src/main/recorder-mode.js')}\n})`, { AbortController, setTimeout, clearTimeout, setImmediate });
   wrapper(load, module, path.join(ROOT, 'src/main'), { argv, env: { UNDERSTUDY_DATA_DIR: envDir } }, Buffer);
   t.after(() => app.quit());
   return { ...module.exports, app, dir, envDir, paths, events, windows, icons, senders, ipcMain, clipboard, permissions,
-    handlers, replies, messages, loginCalls, loginReads,
+    handlers, replies, messages, loginCalls, loginReads, screen, dialogs,
     get setupWindows() { return windows.filter((win) => win.file === path.join(ROOT, 'src/renderer/recorder-setup.html')); },
     get captureWindows() { return windows.filter((win) => win.file === path.join(ROOT, 'src/renderer/capture.html')); },
     invoke(channel, args = [], event) {
@@ -514,7 +544,7 @@ test('Electron wiring sets separate data and lock before loading or capture, and
     const link = rig.senders[0]; link.options.onState('connected');
     assert.equal(icon.tooltip, 'Connected, waiting\n' + VALUE.url);
     link.options.onCommand('start'); assert.equal(rig.captureWindows.length, 1);
-    const win = rig.captureWindows[0]; assert.equal(win.options.show, false);
+    const win = rig.captureWindows[0]; assert.equal(win.options.show, false); assert.equal(win.options.skipTaskbar, true);
     assert.equal(win.options.webPreferences.nodeIntegration, false); assert.equal(win.options.webPreferences.sandbox, true);
     assert.equal(win.options.webPreferences.preload, path.join(ROOT, 'src/preload.js'));
     assert.equal(win.file, path.join(ROOT, 'src/renderer/capture.html'));
@@ -604,7 +634,8 @@ test('the taskbar window opens on every launch and closing it quits the recorder
     rig.icons[0].menu.find((item) => item.label === 'Open').click();
     const win = rig.setupWindows[0]; win.loaded(); await tick();
     assert.equal(win.visible, true); assert.equal(win.options.title, 'Understudy Recorder');
-    assert.equal(win.options.show, false); assert.equal(win.protectionAtLoad, true); assert.equal(win.protectionAtShow, true);
+    assert.equal(win.options.show, false); assert.equal(win.protectionAtLoad, false); assert.equal(win.protectionAtShow, false);
+    assert.equal(win.protected, false, 'The loaded Recorder should be visible in a screen capture');
     assert.equal(win.options.width, 420); assert.equal(win.options.height, 380); assert.equal(win.options.skipTaskbar, false);
     assert.equal(win.options.webPreferences.preload, path.join(ROOT, 'src/recorder-preload.js'));
     assert.equal(win.options.webPreferences.contextIsolation, true); assert.equal(win.options.webPreferences.nodeIntegration, false);
@@ -613,7 +644,7 @@ test('the taskbar window opens on every launch and closing it quits the recorder
     rig.app.emit('window-all-closed'); assert.equal(rig.events.some(([event]) => event === 'quit'), false);
     win.minimised = true; win.visible = false; rig.icons[0].emit('click');
     assert.equal(win.minimised, false); assert.equal(win.visible, true); assert.equal(win.focused, true);
-    assert.equal(win.protectionAtRestore, true); assert.equal(win.protectionAtShow, true);
+    assert.equal(win.protectionAtRestore, false); assert.equal(win.protectionAtShow, false);
     rig.icons[0].menu.find((item) => item.label === 'Open').click(); assert.equal(win.visible, true); assert.equal(rig.setupWindows.length, 1);
     assert.deepEqual(Object.keys(win.openHandler()), ['action']); assert.equal(win.openHandler().action, 'deny');
     let prevented = false; win.webContents.emit('will-navigate', { preventDefault() { prevented = true; } }); assert.equal(prevented, true);
@@ -623,6 +654,121 @@ test('the taskbar window opens on every launch and closing it quits the recorder
     assert.equal(win.dead, true); assert.equal(rig.icons[0].dead, true); assert.equal(rig.captureWindows[0].dead, true);
     assert.ok(rig.events.some(([event]) => event === 'quit'));
   }
+});
+
+test('the recorder appears with screen capture enabled before its page loads and respects a subsequent minimise', async (t) => {
+  const rig = electronFixture(t); await rig.run();
+  const win = rig.setupWindows[0];
+  assert.equal(win.visible, true, 'Startup should immediately show the local window');
+  assert.equal(win.protectionAtShow, false);
+  win.minimised = true; win.visible = false;
+  win.loaded(); await tick();
+  assert.equal(win.visible, false, 'Finishing the page load must not reopen a window the user minimised');
+});
+
+test('recorder startup, tray Open and second launch bring the window onto the cursor display', async (t) => {
+  const rig = electronFixture(t); await rig.run();
+  const [primary, secondary] = rig.screen.displays;
+  const win = rig.setupWindows[0];
+  function assertOn({ workArea: a }) {
+    const b = win.getBounds();
+    assert.ok(b.x >= a.x && b.y >= a.y && b.x + b.width <= a.x + a.width && b.y + b.height <= a.y + a.height,
+      'Recorder ' + JSON.stringify(b) + ' should be inside ' + JSON.stringify(a));
+  }
+  assertOn(secondary);
+  rig.screen.cursor = { x: 50, y: 100 };
+  rig.icons[0].menu.find(item => item.label === 'Open').click();
+  assertOn(primary);
+  rig.screen.cursor = { x: -100, y: 100 };
+  rig.app.emit('second-instance');
+  assertOn(secondary);
+
+  // Windows can activate the taskbar entry directly, without emitting Electron's tray click.
+  const originalBounds = win.getBounds();
+  win.emit('focus');
+  assert.deepEqual(win.getBounds(), originalBounds);
+  rig.screen.displays = [primary]; rig.screen.cursor = { x: 320, y: 200 };
+  win.emit('focus');
+  assertOn(primary);
+  win.setBounds({ ...originalBounds, x: 200, y: -originalBounds.height + 80 });
+  win.restore();
+  assertOn(primary);
+});
+
+test('tray Open brings a maximised recorder to the selected display and preserves its restored size', async (t) => {
+  const rig = electronFixture(t); await rig.run();
+  const [primary, secondary] = rig.screen.displays;
+  const win = rig.setupWindows[0];
+  const normal = win.getNormalBounds();
+  win.maximize();
+  assert.deepEqual(win.getBounds(), secondary.workArea);
+  rig.screen.cursor = { x: 100, y: 100 };
+  rig.icons[0].menu.find(item => item.label === 'Open').click();
+  assert.equal(win.isMaximized(), true);
+  assert.deepEqual(win.getBounds(), primary.workArea);
+  assert.equal(win.getNormalBounds().width, normal.width);
+  assert.equal(win.getNormalBounds().height, normal.height);
+});
+
+test('the recorder recovers its control renderer without stopping capture or looping on a repeated crash', async (t) => {
+  const rig = electronFixture(t, { value: VALUE }); await rig.run();
+  const original = rig.setupWindows[0];
+  original.loaded(); await tick();
+  const link = rig.senders[0];
+  link.options.onState('connected'); link.options.onCommand('start');
+  const capture = rig.captureWindows[0]; capture.loaded(); await tick();
+  original.crash(); await tick();
+  assert.equal(rig.setupWindows.length, 2, 'A crashed recorder page should reopen');
+  const replacement = rig.setupWindows[1];
+  assert.ok(original.dead); assert.ok(replacement.visible);
+  assert.equal(replacement.protectionAtLoad, false);
+  assert.equal(replacement.protectionAtShow, false);
+  replacement.crash(); await tick();
+  assert.equal(rig.setupWindows.length, 2, 'An immediate second crash should wait for the owner to reopen the window');
+  assert.equal(rig.dialogs.length, 1, 'Windows should explain how the user can reopen the controls');
+  rig.icons[0].menu.find(item => item.label === 'Open').click(); await tick();
+  assert.equal(rig.setupWindows.length, 3);
+  assert.ok(rig.setupWindows[2].visible);
+  assert.equal(rig.setupWindows[2].protectionAtShow, false);
+  replacement.failed(new Error('Old render process gone')); await tick();
+  assert.ok(!rig.events.some(([event]) => event === 'quit'), 'A delayed load error from the old window must not quit the recorder');
+  assert.equal(rig.captureWindows.length, 1);
+  assert.equal(capture.dead, false);
+  assert.equal(rig.invoke('recorder:state').recording, true);
+});
+
+test('a background recorder recovers in place without taking focus until the owner clicks Open', async (t) => {
+  const rig = electronFixture(t); await rig.run();
+  const old = rig.setupWindows[0]; old.loaded(); await tick();
+  const before = old.getBounds();
+  rig.screen.cursor = { x: 100, y: 100 };
+  old.focused = false; old.emit('blur');
+  old.crash(); await tick();
+  assert.equal(rig.setupWindows.length, 2);
+  const recovered = rig.setupWindows[1]; recovered.loaded(); await tick();
+  assert.ok(recovered.visible);
+  assert.equal(recovered.protectionAtShow, false);
+  assert.equal(recovered.protected, false);
+  assert.equal(recovered.isFocused(), false, 'Recovery must leave the current app focused');
+  assert.ok(!recovered.movedToTop, 'Recovery must not raise the Recorder over another app');
+  assert.deepEqual(recovered.getBounds(), before);
+  rig.icons[0].menu.find(item => item.label === 'Open').click();
+  assert.ok(recovered.isFocused(), 'Opening the Recorder explicitly should bring it forward');
+  const { x, y, width, height } = recovered.getBounds();
+  assert.equal(rig.screen.getDisplayNearestPoint({ x: x + width / 2, y: y + height / 2 }), rig.screen.getPrimaryDisplay());
+});
+
+test('a minimised recorder waits for the owner to restore the crashed controls', async (t) => {
+  const rig = electronFixture(t); await rig.run();
+  const old = rig.setupWindows[0]; old.loaded(); await tick();
+  old.minimised = true; old.visible = false;
+  old.crash(); await tick();
+  assert.equal(rig.setupWindows.length, 1, 'A minimised recorder must not steal focus');
+  rig.icons[0].emit('click'); await tick();
+  assert.equal(rig.setupWindows.length, 2);
+  assert.ok(rig.setupWindows[1].visible);
+  assert.equal(rig.setupWindows[1].protectionAtShow, false);
+  assert.equal(rig.dialogs.length, 0);
 });
 
 test('setup paste saves, connects and conditionally clears the clipboard without exposing settings', async (t) => {

@@ -66,7 +66,7 @@ async function mockLlm(reply) {
 
 // A Deepgram-shaped live endpoint. After `silenceMs` without audio it emits
 // the next scripted line as an interim result, a final result and speech_final.
-async function mockDeepgram(lines, { silenceMs = 120, speaker = 0, acknowledgeSilence = false } = {}) {
+async function mockDeepgram(lines, { silenceMs = 120, speaker = 0, acknowledgeSilence = false, repeatLastUtterance = false } = {}) {
   const server = http.createServer();
   const wss = new WebSocketServer({ server });
   const stats = { connections: 0, bytes: 0, keepAlives: 0, urls: [], auth: [] };
@@ -87,12 +87,14 @@ async function mockDeepgram(lines, { silenceMs = 120, speaker = 0, acknowledgeSi
       clearTimeout(timer);
       timer = setTimeout(() => {
         if (got < 6400) return; // need at least 200 ms of audio
-        if (next >= lines.length) {
+        const queued = next < lines.length;
+        // A looping fake microphone repeats real speech while the test waits to queue its next line.
+        if (!queued && !(repeatLastUtterance && next > 0)) {
           if (acknowledgeSilence) { got = 0; result('', true, true); start = through; }
           return;
         }
         got = 0;
-        const line = lines[next++];
+        const line = queued ? lines[next++] : lines[next - 1];
         const half = line.split(' ').slice(0, Math.ceil(line.split(' ').length / 2)).join(' ');
         result(half, false, false);
         result(line, true, true);

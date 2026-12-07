@@ -121,6 +121,7 @@ Before the meeting, choose **Test room microphone** on the recorder. Speak where
 Click **What to say** on either PC. Both displays show the same suggested answer as the main PC generates it. The recorder can stay connected between meetings. Audio capture ends when you pause, end the meeting, lose the connection or quit the recorder.
 
 Minimise the recorder to keep it on the Windows taskbar. Its window, tray menu and **Quit recorder** control let you reopen or stop it. Turn on **Start with Windows** if wanted. The packaged recorder keeps its data in `%APPDATA%\Understudy Recorder`.
+If you can see the taskbar icon but cannot find the window, move the pointer to the screen you want and open **Understudy Recorder** again from Start. The tray menu's **Open** does the same. Screen shares and recordings of the recorder PC can show its controls and **What to say** answers. The main PC's overlay keeps its own screen-sharing setting.
 Running `Understudy.exe --recorder` with the main app still works.
 
 ## During a meeting
